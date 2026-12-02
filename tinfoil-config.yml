@@ -13,7 +13,7 @@ networks:
 
 containers:
   - name: room
-    image: "ghcr.io/ttttonyhe/askdata-cleanroom@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    image: "ghcr.io/ttttonyhe/askdata-cleanroom@sha256:e1bda160b585004142feed70f6e171f8291322943137ecb2e38210c84ec71d84" # v0.1.4
     networks: [egress]
     secrets:
       - TINFOIL_API_KEY
