@@ -1,18 +1,37 @@
-# Tinfoil Container Configuration
-# For updates: edit this file, commit, run the workflow (e.g., v0.0.2)
-cvm-version: 0.14.7
+# The measured configuration of the Ask (TEE) clean room. The release workflow replaces the image digest below.
+cvm-version: 0.15.5
 cpus: 2
 memory: 8192
 
+networks:
+  egress:
+    egress: allowlist
+    allow:
+      - atc.tinfoil.sh
+      - inference.tinfoil.sh
+      - aws-1-ca-central-1.pooler.supabase.com
+
 containers:
-  - name: "hello-world"
-    image: "ghcr.io/tinfoilsh/tinfoil-containers-hello-world@sha256:c943b1cab16409e2e686ad71deab30364c27421852cdd6b3080df1c7a38331ed"
-    env:
-      - MESSAGE: "Hello from Tinfoil"
+  - name: room
+    image: "ghcr.io/ttttonyhe/askdata-cleanroom@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    networks: [egress]
     secrets:
-      - GREETING_TOKEN
+      - TINFOIL_API_KEY
+    user: "1000:1000"
+    tmpfs:
+      /tmp: "size=64m"
+    restart: always
+    healthcheck:
+      test: ["CMD", "/usr/bin/env", "-i", "/usr/local/bin/node", "-e", "fetch('http://127.0.0.1:8080/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 3m
 
 shim:
   upstream-port: 8080
   paths:
-    - /*
+    - /api/*
+  origins:
+    - https://ask-data-demo.vercel.app
+    - http://localhost:3000

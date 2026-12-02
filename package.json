@@ -1,0 +1,30 @@
+{
+  "name": "askdata-cleanroom",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26.13.1"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "fetch-model": "node scripts/fetch-model.ts",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@ai-sdk/openai-compatible": "3.0.98",
+    "@huggingface/transformers": "4.3.2",
+    "ai": "7.0.187",
+    "postgres": "4.2.0",
+    "tinfoil": "1.4.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.39.5",
+    "@types/node": "26.6.11",
+    "eslint": "9.39.5",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.74.0"
+  }
+}
