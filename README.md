@@ -21,7 +21,7 @@ The seller's credential never touches the platform. The seller's client verifies
   - `POST /api/ask` streams an answer from the agent.
   - `POST /api/compare` compares a buyer's dataset with the seller's.
 - The agent is `gpt-oss-120b` through Tinfoil's private inference. Its tools measure the data with read-only SQL, search preview rows, and estimate semantic counts with a labeling model that reads a stratified sample.
-- Queries and buyer rows are embedded on the enclave's CPU with `onnx-community/embeddinggemma-2-ONNX` at q8, the model the seller's stored vectors came from. The weights are pinned to one commit and checked byte for byte when the image is built.
+- Queries and buyer rows are embedded on the enclave's CPU with `onnx-community/embeddinggemma-2-ONNX` at q8, the model the seller's stored vectors came from, in a worker thread so that answers keep streaming while a comparison runs. The weights are pinned to one commit and checked byte for byte when the image is built.
 
 ## Hardening
 

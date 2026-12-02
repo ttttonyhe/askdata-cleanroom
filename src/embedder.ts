@@ -1,26 +1,58 @@
-import { AutoConfig, env, mean_pooling, pipeline, type FeatureExtractionPipeline } from "@huggingface/transformers";
+import { Worker } from "node:worker_threads";
 import type { EmbeddingSpec } from "./dataset.ts";
-import { EMBEDDING_BATCH_TOKENS, EMBEDDING_MAX_TOKENS, EMBEDDING_MODEL, MODEL_DIR } from "./settings.ts";
+import type { EmbedReply, EmbedRequest } from "./embed-worker.ts";
 
-// The weights are baked into the image, so the enclave never fetches code-like artifacts at run time.
-env.allowRemoteModels = false;
-env.allowLocalModels = true;
-env.useFSCache = false;
-env.localModelPath = MODEL_DIR;
-
-let loading: Promise<FeatureExtractionPipeline> | undefined;
+// onnxruntime-node runs each inference synchronously on the calling thread. Here that froze the server for every run
+// of a comparison, and a streamed answer, which needs a turn of the event loop for each chunk it decrypts, advanced
+// one chunk per run. So the model lives in a worker, and this thread only posts texts.
+let worker: Worker | undefined;
 let loaded = false;
+let lastId = 0;
+const jobs = new Map<number, PromiseWithResolvers<Float32Array[]>>();
 
-export function loadEmbedder(): Promise<FeatureExtractionPipeline> {
-  loading ??= (async () => {
-    const config = await AutoConfig.from_pretrained(EMBEDDING_MODEL);
-    // The repository also ships vision and audio towers; without these keys transformers.js would load them too.
-    Object.assign(config, { vision_config: null, audio_config: null });
-    const extractor = await pipeline("feature-extraction", EMBEDDING_MODEL, { device: "cpu", dtype: "q8", config });
-    loaded = true;
-    return extractor;
-  })();
-  return loading;
+function embedder(): Worker {
+  if (worker) return worker;
+  const spawned = new Worker(new URL("./embed-worker.ts", import.meta.url));
+  spawned.on("message", ({ id, vectors }: EmbedReply) => {
+    const job = jobs.get(id);
+    jobs.delete(id);
+    if (vectors) {
+      loaded = true;
+      job?.resolve(vectors);
+    } else job?.reject(new Error("the embedder failed"));
+  });
+  // Without a listener a crash in the worker would end the room; the exit handler then fails every waiting job.
+  spawned.on("error", () => console.log("embedder stopped"));
+  // The next call starts a new worker, so `loaded` keeps meaning that the model loads here and /health stays up.
+  spawned.on("exit", () => {
+    worker = undefined;
+    for (const job of jobs.values()) job.reject(new Error("the embedder stopped"));
+    jobs.clear();
+  });
+  worker = spawned;
+  return spawned;
+}
+
+function embed(texts: string[], signal?: AbortSignal): Promise<Float32Array[]> {
+  signal?.throwIfAborted();
+  const target = embedder();
+  const id = (lastId += 1);
+  const job = Promise.withResolvers<Float32Array[]>();
+  jobs.set(id, job);
+  target.postMessage({ id, texts } satisfies EmbedRequest);
+  // A caller that has gone is released at once; the worker drops the job before its next run, or before its first.
+  const abort = () => {
+    if (!jobs.delete(id)) return;
+    target.postMessage({ id, cancel: true } satisfies EmbedRequest);
+    job.reject(signal?.reason);
+  };
+  signal?.addEventListener("abort", abort, { once: true });
+  return job.promise.finally(() => signal?.removeEventListener("abort", abort));
+}
+
+/** Resolves once the worker holds the model; the room calls it at boot and before a seller connects. */
+export async function loadEmbedder(): Promise<void> {
+  await embed([]);
 }
 
 export const embedderLoaded = () => loaded;
@@ -40,63 +72,8 @@ export function dot(a: Float32Array, b: Float32Array): number {
   return sum;
 }
 
-// onnxruntime-node runs each inference synchronously on the main thread, and the room answers nothing meanwhile.
-// Runs therefore go one at a time, each padded to at most EMBEDDING_BATCH_TOKENS, so the server gets a turn between them.
-let queue: Promise<unknown> = Promise.resolve();
-
-function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
-  const turn = queue.then(work);
-  queue = turn.catch(() => undefined);
-  return turn;
-}
-
-/** Consecutive texts grouped so that no group, padded to its longest text, exceeds the token budget. */
-function batches(extractor: FeatureExtractionPipeline, texts: string[]): string[][] {
-  const groups: string[][] = [];
-  let group: string[] = [];
-  let longest = 0;
-  for (const text of texts) {
-    const length = Math.min(EMBEDDING_MAX_TOKENS, extractor.tokenizer.encode(text).length);
-    if (group.length && (group.length + 1) * Math.max(longest, length) > EMBEDDING_BATCH_TOKENS) {
-      groups.push(group);
-      group = [];
-      longest = 0;
-    }
-    group.push(text);
-    longest = Math.max(longest, length);
-  }
-  if (group.length) groups.push(group);
-  return groups;
-}
-
-/**
- * The feature-extraction pipeline's own steps, with an explicit token cap: the tokenizer config allows any length,
- * and an uncapped long row would blow up attention memory on a 2-core enclave.
- */
-async function run(extractor: FeatureExtractionPipeline, texts: string[], dims: number): Promise<Float32Array[]> {
-  const inputs = extractor.tokenizer(texts, { padding: true, truncation: true, max_length: EMBEDDING_MAX_TOKENS });
-  const outputs = await extractor.model(inputs);
-  const pooled = mean_pooling(outputs.last_hidden_state, inputs.attention_mask).normalize(2, -1);
-  const [count = 0, width = 0] = pooled.dims;
-  const data = pooled.data as Float32Array;
-  return Array.from({ length: count }, (_, i) => truncate(data.subarray(i * width, (i + 1) * width), dims));
-}
-
-/** A signal stops the remaining runs once its caller has gone, so a long batch does not hold the room's slots. */
 export async function embedTexts(texts: string[], dims: number, signal?: AbortSignal): Promise<Float32Array[]> {
-  signal?.throwIfAborted();
-  const extractor = await loadEmbedder();
-  const vectors: Float32Array[] = [];
-  for (const group of batches(extractor, texts)) {
-    // Checked before queueing and again when the turn comes, so a caller that has gone never waits behind others.
-    signal?.throwIfAborted();
-    const work = () => {
-      signal?.throwIfAborted();
-      return run(extractor, group, dims);
-    };
-    vectors.push(...(await oneAtATime(work)));
-  }
-  return vectors;
+  return (await embed(texts, signal)).map((vector) => truncate(vector, dims));
 }
 
 export async function embedQuery(spec: EmbeddingSpec, text: string, dims = spec.dims): Promise<Float32Array> {

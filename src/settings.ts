@@ -18,8 +18,8 @@ export const INFERENCE = {
 
 export const EMBEDDING_MODEL = "onnx-community/embeddinggemma-2-ONNX";
 export const EMBEDDING_MAX_TOKENS = 512;
-// Padded tokens per inference run. Each run stalls the server: 16 rows of 512 tokens took 14 s on the 2-vCPU enclave,
-// and the shim answered 502 to a question meanwhile. 1,024 tokens is two long rows, about 2 s.
+// Padded tokens per inference run. Jobs in the embedding worker take turns run by run, so this bounds how long a
+// question's query waits behind a comparison: 16 rows of 512 tokens took 14 s on the 2-vCPU enclave, 1,024 about 2 s.
 export const EMBEDDING_BATCH_TOKENS = 1024;
 export const MODEL_DIR = new URL("../models/", import.meta.url).pathname;
 export const SUPABASE_CA = new URL("../certs/supabase-root-2021.crt", import.meta.url);
