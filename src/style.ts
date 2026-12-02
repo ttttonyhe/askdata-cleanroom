@@ -176,13 +176,15 @@ export function normalizeStream<TOOLS extends ToolSet>() {
   });
 }
 
-// The prompt allows no brackets but citations such as [#3], the form the page links; gpt-oss also writes 【#3】, which
-// the normalizer turns into [#3] afterwards. Models sometimes write a component's name or arguments in place of the
-// call, as in "[ seq=1 label_column="topic" ]"; neither reaches the buyer.
+// The prompt allows no brackets but citations such as [#3], the form the page links; gpt-oss also writes 【#3】 and
+// 【3】, and both leave as [#3]. Models sometimes write a component's name or arguments in place of the call, as in
+// "[ seq=1 label_column="topic" ]"; neither reaches the buyer.
 // An open bracket holds the text back until it closes; one that runs on this long is prose after all, whether or not
 // it closes, so the outcome does not depend on how the text was chunked.
 const LONGEST_MARKER = 300;
-const CITATION = /^[[\u3010]#\d+(?:\s*,\s*#?\d+)*[\]\u3011]$/;
+// A bare number counts only in gpt-oss's own brackets, so a closed interval such as [0, 50] is never taken for one.
+const CITATION = /^(?:\[#\d+(?:\s*,\s*#?\d+)*\]|\u3010#?\d+(?:\s*,\s*#?\d+)*\u3011)$/;
+const GPT_CITATION = /\u3010#?(\d+(?:\s*,\s*#?\d+)*)\u3011/g;
 // A group holds no other open bracket, so "[0, 50) words [#1]" keeps its interval and its citation.
 const BRACKET = new RegExp(`[[\\u3010][^[\\]\\u3010\\u3011\\n]{0,${LONGEST_MARKER - 2}}[\\]\\u3011]`, "g");
 const OPEN_BRACKET = /[[\u3010][^\]\u3011\n]*$/;
@@ -198,9 +200,15 @@ function unbracket(text: string): string {
   return next === text ? text : unbracket(next);
 }
 
+/** Rewrites gpt-oss's citations into the page's form, which numbers every seq: 【3, 4】 becomes [#3, #4]. */
+function plainCitations(text: string): string {
+  return text.replace(GPT_CITATION, (_, list: string) => `[${list.split(/\s*,\s*/).map((seq) => `#${seq.replace("#", "")}`).join(", ")}]`);
+}
+
 /** Splits text into what can go out now and what must wait: an open bracket, or the unfinished last word. */
 function settle(text: string, final: boolean): { ready: string; held: string } {
-  const kept = unbracket(text);
+  // Citations take the page's form before the cut, which can fall on the space inside one.
+  const kept = plainCitations(unbracket(text));
   // Only a bracket opened within the last LONGEST_MARKER characters may still be a marker; an older one is prose.
   const start = Math.max(0, kept.length - (LONGEST_MARKER - 1));
   const offset = kept.slice(start).search(OPEN_BRACKET);

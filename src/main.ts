@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { safeValidateUIMessages } from "ai";
+import { safeValidateUIMessages, type UIMessage } from "ai";
 import { z } from "zod";
 import { answer } from "./agent.ts";
 import { embedderLoaded, loadEmbedder } from "./embedder.ts";
@@ -120,10 +120,11 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       try {
         const body = parse(Ask, await readJson(request, LIMITS.askBytes));
         const validated = await safeValidateUIMessages({ messages: body.messages });
-        // Only the page's own roles: a caller's system message would sit beside the room's own instructions.
-        if (!validated.success || validated.data.some((message) => message.role !== "user" && message.role !== "assistant")) {
-          throw new HttpError(400, "bad_messages");
-        }
+        // Only what the page sends: text from the user and the assistant. A caller's system message would sit beside the
+        // room's own instructions, and a file part would have the model library fetch its URL from inside the room.
+        const foreign = (message: UIMessage) =>
+          (message.role !== "user" && message.role !== "assistant") || message.parts.some((part) => part.type !== "text");
+        if (!validated.success || validated.data.some(foreign)) throw new HttpError(400, "bad_messages");
         await answer(room, validated.data, body.last_seq, response, signal);
       } finally {
         asking -= 1;

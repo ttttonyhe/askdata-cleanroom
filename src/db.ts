@@ -27,10 +27,13 @@ export function connectDatabase(url: string): Sql {
   });
 }
 
-/** Buyer-shaped SQL runs read only as askdata_reader, which can read ds_*.data and nothing else. */
+/**
+ * Buyer-shaped SQL runs read only as askdata_room_reader, which reads this dataset's data table and nothing else. The
+ * platform's askdata_reader would also read every other dataset and the query statistics of the platform's own Ask.
+ */
 export async function withReader<T>(sql: Sql, schema: string, fn: (tx: Tx) => Promise<T>): Promise<T> {
   const result = await sql.begin("read only", async (tx) => {
-    await tx`set local role askdata_reader`;
+    await tx`set local role askdata_room_reader`;
     await tx`set local statement_timeout = '15s'`;
     await tx.unsafe(`set local search_path = ${ident(schema)}, pg_catalog`);
     return fn(tx);

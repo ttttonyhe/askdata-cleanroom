@@ -1,7 +1,7 @@
 import { tool, type ToolSet } from "ai";
 import { z } from "zod";
 import type { Dataset } from "./dataset.ts";
-import { MAX_COMPONENTS } from "./settings.ts";
+import { MAX_COMPONENTS, MAX_RESULT_ROWS } from "./settings.ts";
 import type { Kind, Ledger, Payload } from "./tools.ts";
 
 // Answer components the agent places between its sentences: the model picks the component and points at a released
@@ -24,6 +24,14 @@ function table(entry: Entry): Table {
   const { columns, rows } = entry.payload as { columns?: string[]; rows?: Cell[][] };
   if (!Array.isArray(columns) || !Array.isArray(rows)) throw new DisplayError(`#${entry.seq} has no result table`);
   return { columns, rows };
+}
+
+/** A chart of a result run_sql cut short would pass for the whole, so the agent has to ask for fewer groups first. */
+function whole(entry: Entry): Table {
+  if ((entry.payload as { truncated?: boolean }).truncated) {
+    throw new DisplayError(`#${entry.seq} stops at ${MAX_RESULT_ROWS} rows; query again with fewer groups, such as wider buckets`);
+  }
+  return table(entry);
 }
 
 function column(data: Table, name: string, seq: number): number {
@@ -115,7 +123,7 @@ function resolvers(dataset: Dataset, ledger: Ledger) {
       description: "Rows split into categories as ranked bars, read from a released GROUP BY result, for example rows per topic or per source.",
       input: Breakdown,
       resolve: (input: z.infer<typeof Breakdown>) => {
-        const data = table(released(ledger, input.seq, ["aggregate"]));
+        const data = whole(released(ledger, input.seq, ["aggregate"]));
         const labels = column(data, input.label_column, input.seq);
         const values = column(data, input.value_column, input.seq);
         const bars = data.rows.map((row) => ({ label: String(row[labels]), value: number(row[values], `#${input.seq} ${input.value_column}`) }));
@@ -134,7 +142,7 @@ function resolvers(dataset: Dataset, ledger: Ledger) {
       description: "A histogram read from a released result that counts rows per numeric bucket, for example answer length in steps of 10 words. Optionally mark a value such as the median.",
       input: Distribution,
       resolve: (input: z.infer<typeof Distribution>) => {
-        const data = table(released(ledger, input.seq, ["aggregate"]));
+        const data = whole(released(ledger, input.seq, ["aggregate"]));
         const bucket = column(data, input.bucket_column, input.seq);
         const count = column(data, input.count_column, input.seq);
         const buckets = data.rows
