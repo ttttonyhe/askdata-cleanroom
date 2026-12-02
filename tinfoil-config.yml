@@ -1,5 +1,5 @@
 # The measured configuration of the Ask (TEE) clean room. The release workflow replaces the image digest below.
-cvm-version: 0.15.5
+cvm-version: 0.14.19
 cpus: 2
 memory: 8192
 

@@ -42,7 +42,10 @@ export const SIMILARITY = {
   batchRows: 16,
   matmulRows: 128,
   loadBatch: 10_000,
-  // Cosine cut-offs on the EmbeddingGemma scale, calibrated on the demo's alpaca overlap.
-  nearDuplicate: 0.9,
-  related: 0.75,
+  // EmbeddingGemma cut-offs from alpaca-gpt4 against the seller's alpaca split: a shared prompt with a rewritten
+  // answer scores a median 0.93 (5th percentile 0.84); an unrelated row's best match scores a median 0.74.
+  nearDuplicate: 0.88,
+  related: 0.8,
+  histogramFrom: 0.5,
+  histogramStep: 0.05,
 } as const;

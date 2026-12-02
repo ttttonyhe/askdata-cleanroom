@@ -23,7 +23,15 @@ export type CompareEvent =
 
 type Report = {
   thresholds: { near_duplicate: number; related: number };
-  buyer: { prompts: number; prompts_found: number; sample_rows: number; near_duplicate: number; related: number; unmatched: number };
+  buyer: {
+    prompts: number;
+    prompts_found: number;
+    sample_rows: number;
+    near_duplicate: number;
+    related: number;
+    unmatched: number;
+    histogram: { from: number; to: number; rows: number }[];
+  };
   seller: { rows: number; groups: { name: string; rows: number; same_prompt: number; close_in_sample: number }[] };
 };
 
@@ -156,9 +164,18 @@ export async function compare(connection: Connection, input: CompareInput, emit:
 
   let near = 0;
   let related = 0;
+  const bins = Math.round((1 - SIMILARITY.histogramFrom) / SIMILARITY.histogramStep);
+  const histogram = Array.from({ length: bins }, (_, i) => ({
+    from: Number((SIMILARITY.histogramFrom + i * SIMILARITY.histogramStep).toFixed(2)),
+    to: Number((SIMILARITY.histogramFrom + (i + 1) * SIMILARITY.histogramStep).toFixed(2)),
+    rows: 0,
+  }));
   for (const score of buyerBest) {
     if (score >= SIMILARITY.nearDuplicate) near += 1;
     else if (score >= SIMILARITY.related) related += 1;
+    const bin = Math.min(bins - 1, Math.floor((score - SIMILARITY.histogramFrom) / SIMILARITY.histogramStep));
+    const slot = histogram[Math.max(0, bin)];
+    if (slot) slot.rows += 1;
   }
 
   const byGroup = new Map<string, { rows: number; same_prompt: number; close_in_sample: number }>();
@@ -174,7 +191,15 @@ export async function compare(connection: Connection, input: CompareInput, emit:
   emit({
     type: "report",
     thresholds: { near_duplicate: SIMILARITY.nearDuplicate, related: SIMILARITY.related },
-    buyer: { prompts: keys.size, prompts_found: promptsFound, sample_rows: rows.length, near_duplicate: near, related, unmatched: rows.length - near - related },
+    buyer: {
+      prompts: keys.size,
+      prompts_found: promptsFound,
+      sample_rows: rows.length,
+      near_duplicate: near,
+      related,
+      unmatched: rows.length - near - related,
+      histogram,
+    },
     seller: {
       rows: seller.n,
       groups: [...byGroup.entries()].map(([name, entry]) => ({ name, ...entry })).sort((a, b) => b.rows - a.rows),
