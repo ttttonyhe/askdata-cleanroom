@@ -10,23 +10,17 @@ import { Ledger, measurementTools } from "./tools.ts";
 
 const MAX_OUTPUT_TOKENS = 4096;
 
-/** The highest seq the client already shows, so new results do not reuse a number an earlier answer cites. */
-function lastSeq(messages: UIMessage[]): number {
-  let last = 0;
-  for (const message of messages) {
-    for (const part of message.parts) {
-      const output = (part as { output?: unknown }).output;
-      const seq = typeof output === "object" && output !== null ? (output as { seq?: unknown }).seq : undefined;
-      if (typeof seq === "number" && Number.isInteger(seq)) last = Math.max(last, seq);
-    }
-  }
-  return last;
-}
-
 /** One question in, a streamed answer of prose and components out, in the same format as the seller-hosted Ask. */
-export async function answer(connection: Connection, messages: UIMessage[], response: ServerResponse): Promise<void> {
-  const ledger = new Ledger(lastSeq(messages));
-  const tools = { ...measurementTools(connection, ledger), ...displayTools(connection.dataset, ledger) };
+export async function answer(
+  connection: Connection,
+  messages: UIMessage[],
+  lastSeq: number,
+  response: ServerResponse,
+  signal: AbortSignal,
+): Promise<void> {
+  // Numbering continues after the highest seq the page already shows, so citations stay unique across turns.
+  const ledger = new Ledger(lastSeq);
+  const tools = { ...measurementTools(connection, ledger, signal), ...displayTools(connection.dataset, ledger) };
 
   const result = streamText({
     model: tinfoil(INFERENCE.agentModel),
@@ -37,6 +31,9 @@ export async function answer(connection: Connection, messages: UIMessage[], resp
     stopWhen: isStepCount(MAX_TOOL_CALLS + MAX_COMPONENTS + 2),
     maxOutputTokens: MAX_OUTPUT_TOKENS,
     providerOptions: effort("high"),
+    abortSignal: signal,
+    // The default handler prints the error, and its fields can quote the question or rows; nothing is logged here.
+    onError: () => {},
     experimental_transform: [() => dropPlanning(isComponent), () => stripMarkers(), () => normalizeStream()],
   });
 

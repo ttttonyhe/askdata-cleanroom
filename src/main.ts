@@ -25,6 +25,17 @@ function send(response: ServerResponse, status: number, body: unknown): void {
   response.end(JSON.stringify(body));
 }
 
+/** Aborts when the client leaves before the response is complete, so the model calls and loops it started stop too. */
+function abandoned(response: ServerResponse): AbortSignal {
+  const controller = new AbortController();
+  const leave = () => {
+    if (!response.writableFinished) controller.abort();
+  };
+  if (response.destroyed) leave();
+  else response.once("close", leave);
+  return controller.signal;
+}
+
 async function readJson(request: IncomingMessage, limit: number): Promise<unknown> {
   if (Number(request.headers["content-length"] ?? 0) > limit) throw new HttpError(413, "too_large");
   const chunks: Buffer[] = [];
@@ -68,7 +79,7 @@ async function status(): Promise<unknown> {
 }
 
 const SellerConnect = z.object({ token: z.string().min(1).max(256), database_url: z.string().url().max(2048) });
-const Ask = z.object({ messages: z.array(z.unknown()).min(1).max(LIMITS.askMessages) });
+const Ask = z.object({ messages: z.array(z.unknown()).min(1).max(LIMITS.askMessages), last_seq: z.number().int().min(0).max(1_000_000).default(0) });
 
 async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
   const path = new URL(request.url ?? "/", "http://room").pathname;
@@ -99,16 +110,21 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       return;
     }
 
+    // Each slot is taken before the first await, so two requests arriving together cannot both pass the check.
     case "/api/ask": {
       const room = connected();
       if (!room) throw new HttpError(503, "not_connected");
       if (asking >= LIMITS.concurrentAsks) throw new HttpError(429, "busy");
-      const body = parse(Ask, await readJson(request, LIMITS.askBytes));
-      const validated = await safeValidateUIMessages({ messages: body.messages });
-      if (!validated.success) throw new HttpError(400, "bad_messages");
       asking += 1;
+      const signal = abandoned(response);
       try {
-        await answer(room, validated.data, response);
+        const body = parse(Ask, await readJson(request, LIMITS.askBytes));
+        const validated = await safeValidateUIMessages({ messages: body.messages });
+        // Only the page's own roles: a caller's system message would sit beside the room's own instructions.
+        if (!validated.success || validated.data.some((message) => message.role !== "user" && message.role !== "assistant")) {
+          throw new HttpError(400, "bad_messages");
+        }
+        await answer(room, validated.data, body.last_seq, response, signal);
       } finally {
         asking -= 1;
       }
@@ -119,17 +135,20 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       const room = connected();
       if (!room) throw new HttpError(503, "not_connected");
       if (comparing >= LIMITS.concurrentCompares) throw new HttpError(429, "busy");
-      const input = parse(CompareInput, await readJson(request, LIMITS.compareBytes));
       comparing += 1;
-      response.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-store" });
-      const emit = (event: CompareEvent) => response.write(`${JSON.stringify(event)}\n`);
+      const signal = abandoned(response);
       try {
-        await compare(room, input, emit);
-      } catch {
-        emit({ type: "error", code: "compare_failed" });
+        const input = parse(CompareInput, await readJson(request, LIMITS.compareBytes));
+        response.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-store" });
+        const emit = (event: CompareEvent) => response.write(`${JSON.stringify(event)}\n`);
+        try {
+          await compare(room, input, emit, signal);
+        } catch {
+          if (!signal.aborted) emit({ type: "error", code: "compare_failed" });
+        }
+        response.end();
       } finally {
         comparing -= 1;
-        response.end();
       }
       return;
     }

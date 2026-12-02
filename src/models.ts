@@ -31,26 +31,22 @@ export type InferenceCheck = {
   measurement: string | null;
 };
 
-let check: Promise<InferenceCheck> | undefined;
-
-/** What this enclave verified about the model's enclave, so the page can show it next to its own attestation. */
-export function verifyInference(): Promise<InferenceCheck> {
-  check ??= client.ready().then(
-    () => {
-      const doc = client.getVerificationDocument();
-      return {
-        verified: doc?.securityVerified === true,
-        repo: INFERENCE.configRepo,
-        host: doc?.enclaveHost ?? null,
-        release_tag: doc?.releaseTag ?? null,
-        release_digest: doc?.releaseDigest ?? null,
-        measurement: doc?.enclaveFingerprint ?? null,
-      };
-    },
-    () => {
-      check = undefined;
-      return { verified: false, repo: INFERENCE.configRepo, host: null, release_tag: null, release_digest: null, measurement: null };
-    },
+/**
+ * What this enclave verified about the model's enclave, read on every call: ready() is cached until the SDK re-attests
+ * after a key rotation, so the page always sees the release the prompts go to now.
+ */
+export async function verifyInference(): Promise<InferenceCheck> {
+  const ready = await client.ready().then(
+    () => true,
+    () => false,
   );
-  return check;
+  const doc = client.getVerificationDocument();
+  return {
+    verified: ready && doc.securityVerified,
+    repo: INFERENCE.configRepo,
+    host: (ready && doc.enclaveHost) || null,
+    release_tag: (ready && doc.releaseTag) || null,
+    release_digest: (ready && doc.releaseDigest) || null,
+    measurement: (ready && doc.enclaveFingerprint) || null,
+  };
 }

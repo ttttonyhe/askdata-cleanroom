@@ -12,10 +12,7 @@ export type Kind = "aggregate" | "search" | "estimate";
 export type Refusal = { allowed: false; code: string; message: string };
 export type Payload = Record<string, unknown>;
 
-/**
- * Results released during one request, numbered after the highest seq the client already holds so citations stay
- * unique across turns. The answer components read their numbers from here, never from model text.
- */
+/** Results released during one request. The answer components read their numbers from here, never from model text. */
 export class Ledger {
   readonly entries = new Map<number, { kind: Kind; payload: Payload }>();
   private next: number;
@@ -32,6 +29,11 @@ export class Ledger {
 }
 
 const refusal = (code: string, message: string): Refusal => ({ allowed: false, code, message });
+
+// Inside one SELECT, set_config('role', 'none', true) undoes withReader's role and statement timeout, and these functions
+// run a query string that could build that call. The raw text is matched, so a name hidden in a literal is refused too,
+// and U& escapes are refused because they are the only other way to spell a name.
+const UNSAFE_SQL = /set_config|query_to_xml|cursor_to_xml|ts_stat|ts_rewrite|dblink|u&\s*["']/i;
 
 /** Postgres errors that describe the query may be shown; the rest can quote row values. */
 function sqlRefusal(error: unknown): Refusal {
@@ -64,6 +66,7 @@ async function runSql(connection: Connection, ledger: Ledger, sql: string, purpo
   const { dataset } = connection;
   // Wrapping caps the rows; the newlines keep a trailing line comment from swallowing the wrapper.
   const body = sql.trim().replace(/;\s*$/, "");
+  if (UNSAFE_SQL.test(body)) return refusal("sql_refused", "the query calls a function the room does not run; measure with SELECT, joins and aggregates over data");
   const wrapped = `select * from (\n${body}\n) _q limit ${MAX_RESULT_ROWS + 1}`;
   try {
     // The extended protocol takes exactly one statement, so "; reset role" and friends are refused by the server.
@@ -115,13 +118,13 @@ async function search(connection: Connection, ledger: Ledger, input: { descripti
   });
 }
 
-async function estimate(connection: Connection, ledger: Ledger, input: { predicate: string; labels?: number }) {
+async function estimate(connection: Connection, ledger: Ledger, input: { predicate: string; labels?: number }, signal: AbortSignal) {
   if (estimating >= LIMITS.concurrentEstimates) return refusal("busy", "another estimate is running; try again in a minute");
   estimating += 1;
   try {
     const { dataset } = connection;
     const labels = Math.min(Math.max(input.labels ?? dataset.policy.estimate_labels, 120), dataset.policy.estimate_labels * 2);
-    const result = await estimateCount(connection, input.predicate, labels);
+    const result = await estimateCount(connection, input.predicate, labels, signal);
     return ledger.release("estimate", {
       predicate: input.predicate,
       released: true,
@@ -139,7 +142,7 @@ async function estimate(connection: Connection, ledger: Ledger, input: { predica
 }
 
 /** The measurement tools of the seller-hosted Ask, without its release gate, capped per question. */
-export function measurementTools(connection: Connection, ledger: Ledger): ToolSet {
+export function measurementTools(connection: Connection, ledger: Ledger, signal: AbortSignal): ToolSet {
   let calls = 0;
   const guarded = <I,>(run: (input: I) => Promise<unknown>) => async (input: I) => {
     calls += 1;
@@ -184,7 +187,7 @@ export function measurementTools(connection: Connection, ledger: Ledger): ToolSe
         predicate: z.string().min(4).max(400).describe("The condition a row must meet, stated about the row's content."),
         labels: z.number().int().min(120).max(1200).optional().describe("Rows to label; more narrows the interval and takes longer."),
       }),
-      execute: guarded((input: { predicate: string; labels?: number }) => estimate(connection, ledger, input)),
+      execute: guarded((input: { predicate: string; labels?: number }) => estimate(connection, ledger, input, signal)),
     }),
   };
 }

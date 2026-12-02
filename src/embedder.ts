@@ -60,8 +60,9 @@ export async function embedQuery(spec: EmbeddingSpec, text: string, dims = spec.
   return vector;
 }
 
+/** One pass, as the pipeline's str.format does, so a title holding "{text}" or "$&" goes in as written. */
 export const documentText = (spec: EmbeddingSpec, title: string, text: string) =>
-  spec.document_template.replace("{title}", title).replace("{text}", text);
+  spec.document_template.replace(/\{(title|text)\}/g, (_match, field: string) => (field === "title" ? title : text));
 
 /** The seller's pipeline stored these probe vectors; matching them shows queries land in the same space as the rows. */
 export async function checkProbes(spec: EmbeddingSpec): Promise<number[]> {

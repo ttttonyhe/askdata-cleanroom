@@ -72,7 +72,7 @@ const labeler = () => tinfoil(INFERENCE.labelModel);
  * HyDE (Gao et al., ACL 2023): rows written to meet the predicate sit closer to real matching rows than the
  * predicate's own wording does, so they sharpen the proxy. They never decide the count; the labels do.
  */
-async function exampleVectors(connection: Connection, predicate: string): Promise<Float32Array[]> {
+async function exampleVectors(connection: Connection, predicate: string, signal: AbortSignal): Promise<Float32Array[]> {
   const { dataset } = connection;
   const card = dataset.card as Record<string, unknown>;
   try {
@@ -80,6 +80,7 @@ async function exampleVectors(connection: Connection, predicate: string): Promis
       model: labeler(),
       providerOptions: effort("low"),
       maxOutputTokens: MAX_OUTPUT_TOKENS,
+      abortSignal: signal,
       output: Output.object({
         schema: z.object({ examples: z.array(z.object({ title: z.string().min(1), text: z.string().min(1) })).min(1).max(8) }),
       }),
@@ -90,14 +91,16 @@ async function exampleVectors(connection: Connection, predicate: string): Promis
       ].join("\n"),
     });
     return embedTexts(output.examples.map((row) => documentText(dataset.embedding, row.title, row.text)), dataset.embedding.dims);
-  } catch {
+  } catch (error) {
+    // Without examples the proxy is the predicate alone; a stopped answer stops here instead.
+    if (signal.aborted) throw error;
     return [];
   }
 }
 
 const Labels = z.object({ labels: z.array(z.boolean()) });
 
-async function labelBatch(predicate: string, rows: { title: string; text: string }[]): Promise<boolean[] | null> {
+async function labelBatch(predicate: string, rows: { title: string; text: string }[], signal: AbortSignal): Promise<boolean[] | null> {
   const listing = rows.map((row, i) => `${i + 1}. ${JSON.stringify(row)}`).join("\n");
   const prompt = [
     "You label rows of a dataset against a condition. Judge only what each row says.",
@@ -111,16 +114,29 @@ async function labelBatch(predicate: string, rows: { title: string; text: string
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       // Only the booleans leave this function; the labeler's reasoning is never read.
-      const { output } = await generateText({ model: labeler(), providerOptions: effort("low"), maxOutputTokens: MAX_OUTPUT_TOKENS, output: Output.object({ schema: Labels }), prompt });
+      const { output } = await generateText({
+        model: labeler(),
+        providerOptions: effort("low"),
+        maxOutputTokens: MAX_OUTPUT_TOKENS,
+        abortSignal: signal,
+        output: Output.object({ schema: Labels }),
+        prompt,
+      });
       if (output.labels.length === rows.length) return output.labels;
-    } catch {
-      // A failed or malformed reply is retried once, then the batch is dropped and counted.
+    } catch (error) {
+      // A failed or malformed reply is retried once, then the batch is dropped and counted; a stopped answer stops here.
+      if (signal.aborted) throw error;
     }
   }
   return null;
 }
 
-async function label(connection: Connection, predicate: string, ids: number[]): Promise<{ labels: Map<number, boolean>; dropped: number }> {
+async function label(
+  connection: Connection,
+  predicate: string,
+  ids: number[],
+  signal: AbortSignal,
+): Promise<{ labels: Map<number, boolean>; dropped: number }> {
   const { dataset, sql } = connection;
   const title = templateSql(dataset.roles.title, dataset);
   const text = templateSql(dataset.roles.text, dataset);
@@ -136,8 +152,9 @@ async function label(connection: Connection, predicate: string, ids: number[]): 
   const labels = new Map<number, boolean>();
   let dropped = 0;
   for (let i = 0; i < batches.length; i += CONCURRENCY) {
+    signal.throwIfAborted();
     const group = batches.slice(i, i + CONCURRENCY);
-    const results = await Promise.all(group.map((batch) => labelBatch(predicate, batch.map(({ title: t, text: x }) => ({ title: t, text: x })))));
+    const results = await Promise.all(group.map((batch) => labelBatch(predicate, batch.map(({ title: t, text: x }) => ({ title: t, text: x })), signal)));
     results.forEach((result, j) => {
       const batch = group[j] ?? [];
       if (!result) dropped += batch.length;
@@ -147,9 +164,10 @@ async function label(connection: Connection, predicate: string, ids: number[]): 
   return { labels, dropped };
 }
 
-export async function estimateCount(connection: Connection, predicate: string, budget: number): Promise<Estimate> {
+export async function estimateCount(connection: Connection, predicate: string, budget: number, signal: AbortSignal): Promise<Estimate> {
   const { dataset, sql } = connection;
-  const [query, examples] = await Promise.all([embedQuery(dataset.embedding, predicate), exampleVectors(connection, predicate)]);
+  const [query, examples] = await Promise.all([embedQuery(dataset.embedding, predicate), exampleVectors(connection, predicate, signal)]);
+  signal.throwIfAborted();
   const vectors = [query, ...examples].map(vectorLiteral);
 
   // Proxy score: the smallest cosine distance to the predicate or to any example row.
@@ -169,7 +187,9 @@ export async function estimateCount(connection: Connection, predicate: string, b
   });
 
   for (const stratum of strata) stratum.chosen = sample(stratum.ids, PILOT_PER_STRATUM, random);
-  const pilot = await label(connection, predicate, strata.flatMap((stratum) => stratum.chosen));
+  const pilot = await label(connection, predicate, strata.flatMap((stratum) => stratum.chosen), signal);
+  // With no labels at all the labeler is down or out of credit; spending the rest of the budget would fail the same way.
+  if (!pilot.labels.size) throw new Error("the labeler returned no labels");
   let dropped = pilot.dropped;
   const labels = pilot.labels;
 
@@ -194,7 +214,7 @@ export async function estimateCount(connection: Connection, predicate: string, b
     extra.push(...more);
   });
   if (extra.length) {
-    const second = await label(connection, predicate, extra);
+    const second = await label(connection, predicate, extra, signal);
     second.labels.forEach((value, id) => labels.set(id, value));
     dropped += second.dropped;
   }
@@ -203,6 +223,8 @@ export async function estimateCount(connection: Connection, predicate: string, b
     const seen = stratum.chosen.filter((id) => labels.has(id));
     return { rows: stratum.ids.length, labeled: seen.length, positives: seen.filter((id) => labels.get(id)).length };
   });
+  // A stratum with rows but no labels would count as zero while its interval spans the whole stratum.
+  if (counts.some((c) => c.rows > 0 && c.labeled === 0)) throw new Error("a stratum has no labels");
 
   const estimate = counts.reduce((sum, c) => sum + (c.labeled ? (c.rows * c.positives) / c.labeled : 0), 0);
   const draws = Array.from({ length: DRAWS }, () =>

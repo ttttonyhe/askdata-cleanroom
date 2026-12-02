@@ -1,15 +1,15 @@
 # AskData clean room
 
-This is the code that runs inside a Tinfoil Container, a confidential virtual machine on AMD SEV-SNP hardware, for the Ask (TEE) tab of AskData. A buyer asks questions about a dataset they cannot see, and a seller agent answers them by measuring the seller's data. Neither the platform that runs the enclave nor Tinfoil can read the seller's data, the buyer's questions or the buyer's files. Everything in this repository is public so both sides can check what the enclave does.
+This is the code that runs inside a Tinfoil Container, a confidential virtual machine on AMD SEV-SNP hardware, for the Ask (TEE) tab of AskData. A buyer asks questions about a dataset they cannot see, and a seller agent answers them by measuring the seller's data. The platform that starts the enclave and the cloud host cannot read the enclave's memory or the request bodies sent to it. Everything in this repository is public so both sides can check what the enclave does.
 
 ## Who sees what
 
 | Party | Gives the enclave | Can see |
 | --- | --- | --- |
 | Seller | A read-only database credential, after checking the enclave's hardware measurement | The queries the agent sends to its database |
-| Buyer | Questions and, for a comparison, their own rows | Answers, counts, estimates and preview rows |
-| Platform | Starts and stops the enclave | Nothing that passes through it: request bodies are encrypted to the enclave |
-| Tinfoil | Hardware and model hosting | Nothing: memory is encrypted by the CPU, and model prompts are encrypted to the model's own enclave |
+| Buyer | Questions and, for a comparison, a fingerprint of each prompt and a sample of up to 1,000 rows | Answers, counts, estimates and preview rows |
+| Platform | Starts and stops the enclave | No request bodies: buyers and the seller send them straight to the enclave, encrypted to its key. The platform serves the demo page's code, and it can ask questions like any buyer. |
+| Tinfoil | Hardware and model hosting | No enclave memory, which the CPU encrypts. Model prompts go only to an enclave that runs a signed release of Tinfoil's public router, `tinfoilsh/confidential-model-router`, so Tinfoil could read them only by publishing a release that does. Request sizes and timing are visible to the host. |
 
 The seller's credential never touches the platform. The seller's client verifies the enclave's attestation, checks that its launch measurement equals the one the seller audited, and only then sends the credential, encrypted to a key that exists only inside the enclave. The credential lives in enclave memory and is gone after a restart.
 
@@ -27,8 +27,9 @@ The seller's credential never touches the platform. The seller's client verifies
 
 - The entrypoint starts node with an empty environment plus the one secret it needs, so per-instance variables the measurement does not cover, such as `NODE_OPTIONS`, cannot change the program. The health check runs the same way.
 - Outbound traffic is limited to Tinfoil's attestation and inference hosts and the seller's database pooler. The database certificate is checked against Supabase's root, which ships in `certs/`.
-- The seller token's hash, the allowed browser origins and every limit are constants in `src/settings.ts`, measured with the image.
-- Errors leave the enclave as fixed codes only. Logs never contain rows, questions or credentials.
+- The seller token's hash and every limit are constants in `src/settings.ts`, measured with the image. The allowed browser origins and paths are in `tinfoil-config.yml`, which is measured too.
+- The agent's SQL runs read only as `askdata_reader`, with a 15 second timeout. A query that calls `set_config` or a function that runs a query string is refused, because either could undo those limits from inside one SELECT.
+- HTTP errors leave the enclave as fixed codes. A SQL syntax or name error, SQLSTATE class 42, returns its first line to the agent so it can fix the query; other database errors are withheld because they can quote row values. Logs never contain rows, questions or credentials.
 - Each release records build provenance, so the image digest in the measured config traces back to a commit in this repository.
 
 ## Verify it yourself

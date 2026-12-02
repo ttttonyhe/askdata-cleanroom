@@ -43,8 +43,20 @@ export function promptKey(text: string): string {
   return createHash("sha256").update(normalized).digest().subarray(0, 16).toString("hex");
 }
 
-const fill = (template: string, dataset: Dataset, row: { question: string; answer: string }) =>
-  template.replaceAll(`{${dataset.roles.input}}`, row.question).replaceAll(`{${dataset.roles.output}}`, row.answer);
+/** One pass, as the pipeline's str.format does, so a buyer's text that holds "{answer}" or "$&" goes in as written. */
+const fill = (template: string, dataset: Dataset, row: { question: string; answer: string }) => {
+  const values = new Map([
+    [dataset.roles.input, row.question],
+    [dataset.roles.output, row.answer],
+  ]);
+  return template.replace(/\{([^}]+)\}/g, (match, name: string) => values.get(name) ?? match);
+};
+
+/** Waits for a shared promise unless the request is abandoned first; the promise keeps running for the next request. */
+function unlessAbandoned<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted();
+  return Promise.race([promise, new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))]);
+}
 
 const indexes = new WeakMap<Connection, Promise<SellerIndex>>();
 
@@ -120,14 +132,19 @@ function decodeKeys(base64: string): Set<string> {
  * Compares the buyer's data with every seller row. Exact prompt overlap uses all of the buyer's prompt keys; the
  * semantic part uses the buyer's sample, so the seller-side share of close rows is a lower bound.
  */
-export async function compare(connection: Connection, input: CompareInput, emit: (event: CompareEvent) => void): Promise<void> {
+export async function compare(
+  connection: Connection,
+  input: CompareInput,
+  emit: (event: CompareEvent) => void,
+  signal: AbortSignal,
+): Promise<void> {
   let index = indexes.get(connection);
   if (!index) {
     index = loadIndex(connection, (done, total) => emit({ type: "progress", stage: "loading", done, total }));
     index.catch(() => indexes.delete(connection));
     indexes.set(connection, index);
   }
-  const seller = await index;
+  const seller = await unlessAbandoned(index, signal);
   const { dataset } = connection;
 
   const keys = decodeKeys(input.hashes);
@@ -137,6 +154,7 @@ export async function compare(connection: Connection, input: CompareInput, emit:
   const rows = [...input.rows].sort((a, b) => a.question.length + a.answer.length - (b.question.length + b.answer.length));
   const buyer = new Float32Array(rows.length * SIMILARITY.dims);
   for (let start = 0; start < rows.length; start += SIMILARITY.batchRows) {
+    signal.throwIfAborted();
     const batch = rows.slice(start, start + SIMILARITY.batchRows);
     const texts = batch.map((row) => documentText(dataset.embedding, fill(dataset.roles.title, dataset, row), fill(dataset.roles.text, dataset, row)));
     const vectors = await embedTexts(texts, SIMILARITY.dims);
@@ -147,6 +165,7 @@ export async function compare(connection: Connection, input: CompareInput, emit:
   const buyerBest = new Float32Array(rows.length).fill(-1);
   const sellerBest = new Float32Array(seller.n).fill(-1);
   for (let start = 0; start < rows.length; start += SIMILARITY.matmulRows) {
+    signal.throwIfAborted();
     const count = Math.min(SIMILARITY.matmulRows, rows.length - start);
     const block = new Tensor("float32", buyer.slice(start * SIMILARITY.dims, (start + count) * SIMILARITY.dims), [count, SIMILARITY.dims]);
     const scores = (await matmul(block, seller.matrix)).data as Float32Array;
@@ -174,7 +193,7 @@ export async function compare(connection: Connection, input: CompareInput, emit:
     if (score >= SIMILARITY.nearDuplicate) near += 1;
     else if (score >= SIMILARITY.related) related += 1;
     const bin = Math.min(bins - 1, Math.floor((score - SIMILARITY.histogramFrom) / SIMILARITY.histogramStep));
-    const slot = histogram[Math.max(0, bin)];
+    const slot = histogram[bin];
     if (slot) slot.rows += 1;
   }
 
