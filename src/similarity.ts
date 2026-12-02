@@ -157,7 +157,7 @@ export async function compare(
     signal.throwIfAborted();
     const batch = rows.slice(start, start + SIMILARITY.batchRows);
     const texts = batch.map((row) => documentText(dataset.embedding, fill(dataset.roles.title, dataset, row), fill(dataset.roles.text, dataset, row)));
-    const vectors = await embedTexts(texts, SIMILARITY.dims);
+    const vectors = await embedTexts(texts, SIMILARITY.dims, signal);
     vectors.forEach((vector, i) => buyer.set(vector, (start + i) * SIMILARITY.dims));
     emit({ type: "progress", stage: "embedding", done: Math.min(start + SIMILARITY.batchRows, rows.length), total: rows.length });
   }

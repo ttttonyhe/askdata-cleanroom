@@ -16,16 +16,31 @@ export const STYLE_RULES = `Write like a careful analyst talking to a buyer who 
 - Do not restate the question and do not stack hedges. Say what was measured and what is unknown.
 - Use straight quotes, commas and periods. Never use em dashes or en dashes; write ranges as "10 to 20".
 - Write large numbers with comma separators, such as 100,000, and percentages without a space, such as 83%. Write "about", never an approximation sign.
+- Write an interval as "likely between 4,100 and 7,000", never as "CI" or "confidence interval".
 - Never use these words or their forms: ${BANNED_WORDS.join(", ")}.`;
 
-const QUOTES: Record<string, string> = { "\u2018": "'", "\u2019": "'", "\u201C": '"', "\u201D": '"', "\u2026": "..." };
+// gpt-oss writes curly quotes, non-breaking hyphens, narrow or non-breaking spaces and its own citation brackets
+// such as 【#1】, which the page would show as text; each has a plain form.
+const PLAIN: Record<string, string> = {
+  "\u2018": "'",
+  "\u2019": "'",
+  "\u201C": '"',
+  "\u201D": '"',
+  "\u2026": "...",
+  "\u2010": "-",
+  "\u2011": "-",
+  "\u3010": "[",
+  "\u3011": "]",
+};
+const SPACE = /[\u00A0\u2007\u2009\u202F]/;
+const CONTROL = /\p{Cc}/u;
 const EMOJI = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}]|\u{FE0F}|\u{200D}/u;
 const EM_DASH = "\u2014";
 const EN_DASH = "\u2013";
 
 /**
- * Character-level rewriter that survives arbitrary chunk boundaries: dashes become commas, quotes go straight,
- * and Markdown bold markers (**) disappear, since answers render as plain text.
+ * Character-level rewriter that survives arbitrary chunk boundaries: dashes become commas, quotes, hyphens and spaces
+ * take their plain forms, and Markdown bold markers (**) disappear, since answers render as plain text.
  */
 export function createNormalizer() {
   let pendingSpace = "";
@@ -33,7 +48,8 @@ export function createNormalizer() {
   let pendingStar = false;
   let last = "";
 
-  const rewrite = (char: string): string => {
+  const rewrite = (raw: string): string => {
+    const char = SPACE.test(raw) ? " " : raw;
     // An en dash between digits is a range and becomes a hyphen; any other dash becomes a comma.
     if (char === EN_DASH && !pendingSpace && /\d/.test(last)) return "-";
     if (char === EM_DASH || char === EN_DASH) {
@@ -42,16 +58,18 @@ export function createNormalizer() {
       return ",";
     }
     if (afterDash && char === " ") return "";
-    if (EMOJI.test(char)) return "";
+    if (EMOJI.test(char) || (CONTROL.test(char) && char !== "\n" && char !== "\t")) return "";
     if (afterDash) {
       afterDash = false;
-      return ` ${QUOTES[char] ?? char}`;
+      return ` ${PLAIN[char] ?? char}`;
     }
     if (char === " ") {
       pendingSpace += char;
       return "";
     }
-    const out = (pendingSpace ? " " : "") + (QUOTES[char] ?? char);
+    // A percentage keeps no space before its sign, as the style rules ask.
+    if (char === "%" && /\d/.test(last)) pendingSpace = "";
+    const out = (pendingSpace ? " " : "") + (PLAIN[char] ?? char);
     pendingSpace = "";
     return out;
   };
@@ -158,26 +176,56 @@ export function normalizeStream<TOOLS extends ToolSet>() {
   });
 }
 
-// Component names and bare bracketed numbers never belong in prose, but models sometimes write them in place of a
-// tool call. Citations keep their [#seq] form, which this leaves alone.
-const MARKER = /\bshow_[a-z_]+\b(?:\[[^\]]*\])?|\[\d+\]|\[(?:component|placeholder)[^\]]*\]/gi;
+// The prompt allows no brackets but citations such as [#3], the form the page links; gpt-oss also writes 【#3】, which
+// the normalizer turns into [#3] afterwards. Models sometimes write a component's name or arguments in place of the
+// call, as in "[ seq=1 label_column="topic" ]"; neither reaches the buyer.
+// An open bracket holds the text back until it closes; one that runs on this long is prose after all, whether or not
+// it closes, so the outcome does not depend on how the text was chunked.
+const LONGEST_MARKER = 300;
+const CITATION = /^[[\u3010]#\d+(?:\s*,\s*#?\d+)*[\]\u3011]$/;
+// A group holds no other open bracket, so "[0, 50) words [#1]" keeps its interval and its citation.
+const BRACKET = new RegExp(`[[\\u3010][^[\\]\\u3010\\u3011\\n]{0,${LONGEST_MARKER - 2}}[\\]\\u3011]`, "g");
+const OPEN_BRACKET = /[[\u3010][^\]\u3011\n]*$/;
+const COMPONENT_NAME = /\bshow_[a-z_]+\b/gi;
 
-/** Removes stray component markers from text, holding back only the unfinished last word of each delta. */
+// A removed group leaves one mark per character until the component names are gone, so the words on either side stay
+// apart and every length check sees the same offsets as the raw stream did.
+const GAP = "\0";
+
+/** Removes every bracket group but citations, innermost first, so nested arguments go with their group. */
+function unbracket(text: string): string {
+  const next = text.replace(BRACKET, (group) => (CITATION.test(group) ? group : GAP.repeat(group.length)));
+  return next === text ? text : unbracket(next);
+}
+
+/** Splits text into what can go out now and what must wait: an open bracket, or the unfinished last word. */
+function settle(text: string, final: boolean): { ready: string; held: string } {
+  const kept = unbracket(text);
+  // Only a bracket opened within the last LONGEST_MARKER characters may still be a marker; an older one is prose.
+  const start = Math.max(0, kept.length - (LONGEST_MARKER - 1));
+  const offset = kept.slice(start).search(OPEN_BRACKET);
+  const open = offset >= 0 ? start + offset : -1;
+  const waiting = !final && open >= 0;
+  const body = waiting ? kept.slice(0, open) : kept;
+  const cut = final || waiting ? body.length : Math.max(body.lastIndexOf(" "), body.lastIndexOf("\n")) + 1;
+  const ready = body.slice(0, cut).replace(COMPONENT_NAME, "").replaceAll(GAP, "");
+  return { ready, held: body.slice(cut) + (waiting ? kept.slice(open) : "") };
+}
+
+/** Removes stray component markers from text, holding back an open bracket or the unfinished last word of each delta. */
 export function stripMarkers<TOOLS extends ToolSet>() {
   const pending = new Map<string, string>();
   return new TransformStream<TextStreamPart<TOOLS>, TextStreamPart<TOOLS>>({
     transform(part, controller) {
       if (part.type === "text-delta") {
-        const text = (pending.get(part.id) ?? "") + part.text;
-        const cut = Math.max(text.lastIndexOf(" "), text.lastIndexOf("\n")) + 1;
-        pending.set(part.id, text.slice(cut));
-        const ready = text.slice(0, cut).replace(MARKER, "");
+        const { ready, held } = settle((pending.get(part.id) ?? "") + part.text, false);
+        pending.set(part.id, held);
         if (ready) controller.enqueue({ ...part, text: ready });
         return;
       }
       if (part.type === "text-end") {
-        const rest = (pending.get(part.id) ?? "").replace(MARKER, "");
-        if (rest) controller.enqueue({ type: "text-delta", id: part.id, text: rest } as TextStreamPart<TOOLS>);
+        const { ready } = settle(pending.get(part.id) ?? "", true);
+        if (ready) controller.enqueue({ type: "text-delta", id: part.id, text: ready } as TextStreamPart<TOOLS>);
         pending.delete(part.id);
       }
       controller.enqueue(part);

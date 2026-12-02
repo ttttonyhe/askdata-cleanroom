@@ -1,6 +1,6 @@
 import { AutoConfig, env, mean_pooling, pipeline, type FeatureExtractionPipeline } from "@huggingface/transformers";
 import type { EmbeddingSpec } from "./dataset.ts";
-import { EMBEDDING_MAX_TOKENS, EMBEDDING_MODEL, MODEL_DIR } from "./settings.ts";
+import { EMBEDDING_BATCH_TOKENS, EMBEDDING_MAX_TOKENS, EMBEDDING_MODEL, MODEL_DIR } from "./settings.ts";
 
 // The weights are baked into the image, so the enclave never fetches code-like artifacts at run time.
 env.allowRemoteModels = false;
@@ -40,18 +40,63 @@ export function dot(a: Float32Array, b: Float32Array): number {
   return sum;
 }
 
+// onnxruntime-node runs each inference synchronously on the main thread, and the room answers nothing meanwhile.
+// Runs therefore go one at a time, each padded to at most EMBEDDING_BATCH_TOKENS, so the server gets a turn between them.
+let queue: Promise<unknown> = Promise.resolve();
+
+function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
+  const turn = queue.then(work);
+  queue = turn.catch(() => undefined);
+  return turn;
+}
+
+/** Consecutive texts grouped so that no group, padded to its longest text, exceeds the token budget. */
+function batches(extractor: FeatureExtractionPipeline, texts: string[]): string[][] {
+  const groups: string[][] = [];
+  let group: string[] = [];
+  let longest = 0;
+  for (const text of texts) {
+    const length = Math.min(EMBEDDING_MAX_TOKENS, extractor.tokenizer.encode(text).length);
+    if (group.length && (group.length + 1) * Math.max(longest, length) > EMBEDDING_BATCH_TOKENS) {
+      groups.push(group);
+      group = [];
+      longest = 0;
+    }
+    group.push(text);
+    longest = Math.max(longest, length);
+  }
+  if (group.length) groups.push(group);
+  return groups;
+}
+
 /**
  * The feature-extraction pipeline's own steps, with an explicit token cap: the tokenizer config allows any length,
  * and an uncapped long row would blow up attention memory on a 2-core enclave.
  */
-export async function embedTexts(texts: string[], dims: number): Promise<Float32Array[]> {
-  const extractor = await loadEmbedder();
+async function run(extractor: FeatureExtractionPipeline, texts: string[], dims: number): Promise<Float32Array[]> {
   const inputs = extractor.tokenizer(texts, { padding: true, truncation: true, max_length: EMBEDDING_MAX_TOKENS });
   const outputs = await extractor.model(inputs);
   const pooled = mean_pooling(outputs.last_hidden_state, inputs.attention_mask).normalize(2, -1);
   const [count = 0, width = 0] = pooled.dims;
   const data = pooled.data as Float32Array;
   return Array.from({ length: count }, (_, i) => truncate(data.subarray(i * width, (i + 1) * width), dims));
+}
+
+/** A signal stops the remaining runs once its caller has gone, so a long batch does not hold the room's slots. */
+export async function embedTexts(texts: string[], dims: number, signal?: AbortSignal): Promise<Float32Array[]> {
+  signal?.throwIfAborted();
+  const extractor = await loadEmbedder();
+  const vectors: Float32Array[] = [];
+  for (const group of batches(extractor, texts)) {
+    // Checked before queueing and again when the turn comes, so a caller that has gone never waits behind others.
+    signal?.throwIfAborted();
+    const work = () => {
+      signal?.throwIfAborted();
+      return run(extractor, group, dims);
+    };
+    vectors.push(...(await oneAtATime(work)));
+  }
+  return vectors;
 }
 
 export async function embedQuery(spec: EmbeddingSpec, text: string, dims = spec.dims): Promise<Float32Array> {

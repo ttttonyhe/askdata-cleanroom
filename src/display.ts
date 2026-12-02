@@ -162,7 +162,7 @@ function resolvers(dataset: Dataset, ledger: Ledger) {
       },
     },
     show_examples: {
-      description: "Verbatim example rows from the preview pool, read from a released search_examples result. Pick the rows that best illustrate the point.",
+      description: "Verbatim example rows from the preview set, read from a released search_examples result. Pick the rows that best illustrate the point.",
       input: Examples,
       resolve: (input: z.infer<typeof Examples>) => {
         const entry = released(ledger, input.seq, ["search"]);

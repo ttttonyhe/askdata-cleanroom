@@ -90,7 +90,7 @@ async function exampleVectors(connection: Connection, predicate: string, signal:
         `Write 4 short, varied rows that clearly meet this condition: ${predicate}`,
       ].join("\n"),
     });
-    return embedTexts(output.examples.map((row) => documentText(dataset.embedding, row.title, row.text)), dataset.embedding.dims);
+    return await embedTexts(output.examples.map((row) => documentText(dataset.embedding, row.title, row.text)), dataset.embedding.dims, signal);
   } catch (error) {
     // Without examples the proxy is the predicate alone; a stopped answer stops here instead.
     if (signal.aborted) throw error;

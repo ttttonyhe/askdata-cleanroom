@@ -34,6 +34,7 @@ export async function answer(
     abortSignal: signal,
     // The default handler prints the error, and its fields can quote the question or rows; nothing is logged here.
     onError: () => {},
+    // Markers go before normalizing, which then collapses the spaces they leave and turns a kept 【#1】 into [#1].
     experimental_transform: [() => dropPlanning(isComponent), () => stripMarkers(), () => normalizeStream()],
   });
 

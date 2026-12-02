@@ -172,7 +172,7 @@ export function measurementTools(connection: Connection, ledger: Ledger, signal:
     }),
     search_examples: tool({
       description:
-        "Find verbatim example rows in the preview pool that match a description, ranked by meaning and keywords. Only preview rows can be shown, so absence here does not mean absence in the full dataset; use estimate_count for that.",
+        "Find verbatim example rows in the preview set that match a description, ranked by meaning and keywords. Only preview rows can be shown, so absence here does not mean absence in the full dataset; use estimate_count for that.",
       inputSchema: z.object({
         description: z.string().min(2).max(500).describe("What the rows should be about, in any language."),
         keywords: z.string().max(200).describe("English keywords for full-text matching; may be empty."),
