@@ -15,7 +15,10 @@ COPY --from=build /app/models models
 COPY package.json ./
 COPY certs certs
 COPY src src
+COPY private-search private-search
 USER 1000:1000
+# Fail the build instead of the boot when the private search trust policy or its SKILL is malformed.
+RUN node -e "import('/app/private-search/http.mjs').then((m) => m.createPrivateSearch(''))"
 EXPOSE 8080
 # env -i drops every variable the measured config did not name, so unmeasured instance variables such as
 # NODE_OPTIONS never reach node; SIGUSR1 would otherwise open an inspector inside the enclave.

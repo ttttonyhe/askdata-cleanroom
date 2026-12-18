@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { safeValidateUIMessages, type UIMessage } from "ai";
 import { z } from "zod";
+import { createPrivateSearch } from "../private-search/http.mjs";
 import { answer } from "./agent.ts";
 import { embedderLoaded, loadEmbedder } from "./embedder.ts";
 import { verifyInference } from "./models.ts";
@@ -63,6 +64,9 @@ const tokenMatches = (token: string) =>
 
 let asking = 0;
 let comparing = 0;
+
+// Private search shares this enclave and its inference key, but none of the seller's database state.
+const privateSearch = createPrivateSearch(process.env.TINFOIL_API_KEY);
 
 async function status(): Promise<unknown> {
   const { state, code } = roomState();
@@ -154,12 +158,19 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       return;
     }
 
+    case "/api/room":
+    case "/api/provision":
+      await privateSearch(request, response);
+      return;
+
     default:
       throw new HttpError(404, "not_found");
   }
 }
 
-const server = createServer((request, response) => {
+// A client that trickles its request must not hold a slot for Node's default five minutes. A minute covers the largest
+// body a page sends, a comparison of about 2.5 MB; Private search's original server allowed 45 s.
+const server = createServer({ headersTimeout: 10_000, requestTimeout: 60_000 }, (request, response) => {
   route(request, response).catch((error: unknown) => {
     if (response.headersSent) {
       response.destroy();

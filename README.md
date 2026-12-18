@@ -1,6 +1,6 @@
 # AskData clean room
 
-This is the code that runs inside a Tinfoil Container, a confidential virtual machine on AMD SEV-SNP hardware, for the Ask (TEE) tab of AskData. A buyer asks questions about a dataset they cannot see, and a seller agent answers them by measuring the seller's data. The platform that starts the enclave and the cloud host cannot read the enclave's memory or the request bodies sent to it. Everything in this repository is public so both sides can check what the enclave does.
+This is the code that runs inside a Tinfoil Container, a confidential virtual machine on AMD SEV-SNP hardware, for the Ask (TEE) tab and the Private search page of AskData. In Ask (TEE), a buyer asks questions about a dataset they cannot see, and a seller agent answers them by measuring the seller's data. The platform that starts the enclave and the cloud host cannot read the enclave's memory or the request bodies sent to it. Everything in this repository is public so both sides can check what the enclave does.
 
 ## Who sees what
 
@@ -15,11 +15,12 @@ The seller's credential never touches the platform. The seller's client verifies
 
 ## What runs here
 
-- `src/main.ts` serves five routes. `GET /health` stays inside the enclave; the shim exposes only `/api/*`.
+- `src/main.ts` serves seven routes. `GET /health` stays inside the enclave; the shim exposes only `/api/*`.
   - `POST /api/status` reports whether the seller has connected and what the enclave verified about the model's enclave.
   - `POST /api/seller/connect` takes the seller's token and credential.
   - `POST /api/ask` streams an answer from the agent.
   - `POST /api/compare` compares a buyer's dataset with the seller's.
+  - `POST /api/room` and `POST /api/provision` belong to Private search, handed to `private-search/http.mjs`.
 - The agent is `gpt-oss-120b` through Tinfoil's private inference. Its tools measure the data with read-only SQL, search preview rows, and estimate semantic counts with a labeling model that reads a stratified sample.
 - Queries and buyer rows are embedded on the enclave's CPU with `onnx-community/embeddinggemma-2-ONNX` at q8, the model the seller's stored vectors came from, in a worker thread so that answers keep streaming while a comparison runs. The weights are pinned to one commit and checked byte for byte when the image is built.
 
@@ -32,20 +33,11 @@ The seller's credential never touches the platform. The seller's client verifies
 - HTTP errors leave the enclave as fixed codes. A SQL syntax or name error, SQLSTATE class 42, returns its first line to the agent so it can fix the query; other database errors are withheld because they can quote row values. Logs never contain rows, questions or credentials.
 - Each release records build provenance, so the image digest in the measured config traces back to a commit in this repository.
 
-## Verify it yourself
+## Private search
 
-```bash
-tinfoil attestation verify -e <enclave-host> -r ttttonyhe/askdata-cleanroom
-gh attestation verify oci://ghcr.io/ttttonyhe/askdata-cleanroom@<digest> --repo ttttonyhe/askdata-cleanroom
-```
+`private-search/` runs a second room in the same enclave, ported from Brickroad's private search and trimmed to the four operations its page uses. A buyer describes the data they need, an agent searches a catalog of sellers, and the buyer can then compare one column of their own sample with a seller's approved rows. It runs in the same Node process as Ask (TEE), so the two share the inference key, its spending cap, a restart and the release measurement, but none of the seller's database state.
 
-## Limitations of this version
-
-- Query results reach the buyer's browser as evidence, up to 200 rows a query, and the only rule that keeps the agent from selecting rows or writing them out is in its system prompt. Release rules and differential privacy come in a later version.
-- In the demo, the platform's server plays the seller and holds the seller's credential. In production that client runs on the seller's machine.
-- The seller's database sees the agent's queries.
-- The demo page's JavaScript comes from the platform, so a buyer who does not trust the platform should verify with the SDK or the CLI.
-
-## Release
-
-Run the **Tinfoil Release** workflow with a version such as `v0.1.0`. It builds and attests the image, pins its digest in `tinfoil-config.yml` on a release commit, tags it, and dispatches the measurement.
+- **Catalog grant.** The AskData server signs each session's catalog with Ed25519: the listings' ids, titles, suppliers and descriptions, the site's origin, the time and a one-use id. The room checks the signature against the issuer key in `private-search/policy.json`, accepts a grant within 60 seconds of signing, and gives the browser a session token that lasts 10 minutes or 120 requests. At 48 sessions the room drops the oldest, whose page then asks for a fresh grant.
+- **Seller snapshots.** Each seller signs the rows they approve for one dataset, with a key that `policy.json` binds to that dataset, and posts them to `POST /api/provision` after checking the enclave the same way the seller of Ask (TEE) does. A newer snapshot replaces the older one, an empty one revokes it, and every snapshot expires after an hour and is gone after a restart. In the demo the AskData server plays the six sellers with public Stanford Alpaca rows.
+- **What leaves.** `search_catalog`, `read_dataset`, `count_rows`, `compare_sample` and `submit_answer` are the agent's only tools, defined by `private-search/skills/public-index-search/SKILL.md`, which the room reads at boot so it is measured too. A count leaves only when at least five distinct rows stand behind it and five others do not. Overlap is exact after normalizing case, spacing and Unicode, or near by a 12 of 16 trigram MinHash rule. The room checks every number in an answer against the tool results the answer cites. Rows never leave, and the model sees only listings, the question, the last four turns and released counts.
+- **Changing it.** `policy.json` holds the site's origin, the catalog key and the sellers' public keys. A new seller, a new key or a new origin needs a release, because the image measures the file. The image build refuses a malformed policy or SKILL.

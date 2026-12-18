@@ -1,0 +1,48 @@
+// The release rule every answer from the room follows. A count leaves only
+// when at least K distinct rows stand behind it and at least K others do not,
+// so neither side of a group isolates a few rows.
+export const K = 5;
+export const SUPPRESSED =
+  'Withheld under the five-distinct-row minimum for each group.';
+
+export function requireValid(ok) {
+  if (!ok) throw new Error('invalid_request');
+}
+
+export function normalize(value, limit, allowBlank = false) {
+  requireValid(
+    typeof value === 'string' &&
+      value.length <= limit &&
+      value.isWellFormed() &&
+      !value.includes('\0'),
+  );
+  const text = value
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/\s+/gu, ' ')
+    .trim();
+  requireValid(text.length <= limit && (allowBlank || text.length > 0));
+  return text;
+}
+
+export function distinctRows(rows, buyer) {
+  requireValid(Array.isArray(rows) && rows.length <= (buyer ? 500 : 10_000));
+  if (buyer) requireValid(rows.length > 0);
+  const unique = new Set();
+  let remaining = buyer ? 1_000_000 : 2_000_000;
+  for (const row of rows) {
+    const text = normalize(row, buyer ? 2000 : 8192);
+    remaining -= Math.max(text.length, row.length);
+    requireValid(remaining >= 0);
+    unique.add(text);
+  }
+  return unique;
+}
+
+export function releasable(count, size) {
+  return count >= K && size - count >= K;
+}
+
+export function fraction(count, size) {
+  return `${count} of ${size} (${((count * 100) / size).toFixed(1)}%)`;
+}
