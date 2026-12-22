@@ -1,12 +1,13 @@
 // The public-index search agent. It runs inside the room, reasons with the
-// SKILL's model in Tinfoil's attested enclave, and reads seller data only
-// through tools that apply the release rule in gate.mjs.
+// model the buyer picked, and reads seller data only through tools that apply
+// the release rule in gate.mjs.
 import { readFileSync } from 'node:fs';
 
+import { generateText, jsonSchema, tool, ToolChoiceViolationError } from 'ai';
 import { parse } from 'yaml';
 
+import { plainText } from '../src/style.ts';
 import { compareDistinct } from './comparison.mjs';
-import { createTinfoilInference } from './confidential-llm.mjs';
 import {
   K,
   SUPPRESSED,
@@ -192,7 +193,6 @@ export function loadSkill(
     meta.inspection.tools?.join() !==
       'compare_sample,count_rows,submit_answer' ||
     !meta.inspection.output?.properties?.answer?.maxLength ||
-    typeof meta.harness.model !== 'string' ||
     !['auto', 'required'].includes(meta.harness.tool_choice) ||
     meta.tools?.join() !== Object.keys(TOOLS).join()
   )
@@ -337,78 +337,58 @@ function gateProblems(answer, evidence, schema, query) {
   return problems;
 }
 
-const failure = (error) =>
-  error?.message === 'model_key_missing'
-    ? 'model_key_missing'
-    : 'model_unavailable';
-
-function parseArguments(call) {
-  try {
-    const args = JSON.parse(call?.function?.arguments ?? '');
-    return args && typeof args === 'object' && !Array.isArray(args)
-      ? args
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-export function createIndexAgent({
-  apiKey,
-  skill = loadSkill(),
-  inference = createTinfoilInference({
-    apiKey,
-    model: skill.meta.harness.model,
-    timeoutMs: 30000,
-  }),
-}) {
-  const { meta, instructions } = skill;
-  const searchTools = meta.tools.map((name) => ({
-    type: 'function',
-    function: {
+// No tool has an execute function, so the SDK returns each call to the loop
+// below, which checks it, runs it and numbers its evidence.
+const toolset = (definitions) =>
+  Object.fromEntries(
+    definitions.map(([name, { description, parameters }]) => [
       name,
-      description: TOOLS[name].description,
-      parameters:
-        name === 'submit_answer' ? meta.output : TOOLS[name].parameters,
-    },
-  }));
+      tool({ description, inputSchema: jsonSchema(parameters) }),
+    ]),
+  );
+
+const isObject = (value) =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+export function createIndexAgent({ models, skill = loadSkill() }) {
+  const { meta, instructions } = skill;
+  const searchTools = toolset(
+    meta.tools.map((name) => [
+      name,
+      name === 'submit_answer'
+        ? { ...TOOLS[name], parameters: meta.output }
+        : TOOLS[name],
+    ]),
+  );
+  const wanted = {
+    effort: meta.harness.reasoning_effort,
+    maxOutputTokens: meta.harness.max_output_tokens,
+  };
   const budget = {
     ms: meta.budget.wall_clock_s.default * 1000,
     turns: meta.budget.model_turns.default,
     calls: meta.budget.tool_calls.default,
   };
 
-  async function verify() {
-    try {
-      return (await inference.verify()).verification;
-    } catch (error) {
-      return { error: failure(error) };
-    }
-  }
-
-  function run(catalog, query) {
+  function run(catalog, query, model, signal) {
     const view = openView(catalog);
-    const messages = [
-      {
-        role: 'system',
-        content: `${instructions}\n\nWrite the summary and every reason in ${languageOf(query)}.`,
-      },
-      { role: 'user', content: query },
-    ];
     return execute({
+      model,
+      signal,
       tools: searchTools,
       showPartialEvidence: true,
-      messages,
+      system: `${instructions}\n\nWrite the summary and every reason in ${languageOf(query)}.`,
+      prompt: query,
       invoke: (name, args) => TOOLS[name].run(view, args),
       submit(args, evidence) {
         const problems = gateProblems(args, evidence, meta.output, query);
         if (problems.length) return { error: problems.slice(0, 6).join(' ') };
         return {
           answer: {
-            summary: args.summary.trim(),
+            summary: plainText(args.summary),
             results: args.results.map((result) => ({
               ...listing(view.dataset(result.id)),
-              reason: result.reason.trim(),
+              reason: plainText(result.reason),
               evidence: result.evidence,
             })),
           },
@@ -417,7 +397,7 @@ export function createIndexAgent({
     });
   }
 
-  function inspect(item, query, history, sample) {
+  function inspect(item, query, history, sample, model, signal) {
     // Expose only tools scoped to this listing and the current attachment.
     // No model-supplied id, file path or row content is accepted.
     const view = openView([item]);
@@ -461,34 +441,30 @@ export function createIndexAgent({
         parameters: spec.output,
       },
     };
-    const tools = spec.tools
-      .filter((name) => {
-        if (name === 'submit_answer') return true;
-        if (name === 'count_rows') return Boolean(item.rows?.length);
-        return Boolean(sample);
-      })
-      .map((name) => ({
-        type: 'function',
-        function: { name, ...definitions[name] },
-      }));
+    const tools = toolset(
+      spec.tools
+        .filter((name) => {
+          if (name === 'submit_answer') return true;
+          if (name === 'count_rows') return Boolean(item.rows?.length);
+          return Boolean(sample);
+        })
+        .map((name) => [name, definitions[name]]),
+    );
 
     let comparison;
     return execute({
+      model,
+      signal,
       tools,
-      messages: [
-        {
-          role: 'system',
-          content: [
-            spec.instructions,
-            needsCounts &&
-              'Call count_rows for the requested keyword(s) and report those results, even when also comparing overlap.',
-            `Respond in ${language}.`,
-          ]
-            .filter(Boolean)
-            .join('\n'),
-        },
-        { role: 'user', content: JSON.stringify({ facts, history, question }) },
-      ],
+      system: [
+        spec.instructions,
+        needsCounts &&
+          'Call count_rows for the requested keyword(s) and report those results, even when also comparing overlap.',
+        `Respond in ${language}.`,
+      ]
+        .filter(Boolean)
+        .join('\n'),
+      prompt: JSON.stringify({ facts, history, question }),
       invoke(name, args) {
         if (name === 'compare_sample') {
           requireValid(sample && Object.keys(args).length === 0);
@@ -548,27 +524,32 @@ export function createIndexAgent({
               error: `Use only current evidence. Unsupported number: ${value}.`,
             };
         }
-        return { answer: answer.trim(), ...(comparison && { comparison }) };
+        return { answer: plainText(answer), ...(comparison && { comparison }) };
       },
     });
   }
 
   async function execute({
+    model,
+    signal,
     tools,
-    messages,
+    system,
+    prompt,
     invoke,
     submit,
     showPartialEvidence = false,
   }) {
     const started = Date.now();
+    const messages = [{ role: 'user', content: prompt }];
     const evidence = [];
-    let model = null;
+    let inference = null;
     let calls = 0;
     let turns = 0;
     const report = (extra) => ({
       ...extra,
       evidence: extra.error && !showPartialEvidence ? [] : evidence,
-      model,
+      model: model.id,
+      inference,
       run: { turns, toolCalls: calls, ms: Date.now() - started },
     });
 
@@ -576,84 +557,81 @@ export function createIndexAgent({
       const left = budget.ms - (Date.now() - started);
       if (left <= 0) break;
       turns++;
-      let data;
+      const timeout = AbortSignal.timeout(left);
+      let reply = null;
       try {
-        ({ data, verification: model } = await inference.chat(
-          {
-            messages,
-            tools,
-            tool_choice: meta.harness.tool_choice,
-            reasoning_effort: meta.harness.reasoning_effort,
-            max_tokens: meta.harness.max_output_tokens,
-          },
-          left,
-        ));
+        reply = await generateText({
+          ...models.callSettings(model, wanted),
+          // Closed models refuse a forced call or stall on it, so the loop
+          // asks them again when a reply comes without one.
+          toolChoice: model.enclave ? meta.harness.tool_choice : 'auto',
+          system,
+          messages,
+          tools,
+          abortSignal: AbortSignal.any([signal, timeout]),
+        });
       } catch (error) {
-        return report({ error: failure(error) });
+        if (timeout.aborted) break;
+        // Nothing of the error leaves the room, because it can quote a prompt.
+        if (!ToolChoiceViolationError.isInstance(error))
+          return report({ error: 'model_unavailable' });
       }
-      const message = data?.choices?.[0]?.message;
-      const toolCalls = Array.isArray(message?.tool_calls)
-        ? message.tool_calls.filter(
-            (call) =>
-              typeof call?.function?.name === 'string' &&
-              typeof call.id === 'string',
-          )
-        : [];
-      messages.push({
-        role: 'assistant',
-        content: message?.content ?? '',
-        ...(toolCalls.length && { tool_calls: toolCalls }),
-      });
-      if (!toolCalls.length) {
-        messages.push({
+      if (model.enclave) {
+        inference = await models.verifyInference();
+        if (!inference.verified) return report({ error: 'model_unavailable' });
+      }
+      if (reply?.finishReason === 'content-filter')
+        return report({ error: 'model_refused' });
+      if (!reply?.toolCalls.length) {
+        messages.push(...(reply?.responseMessages ?? []), {
           role: 'user',
           content: 'Finish by calling submit_answer.',
         });
         continue;
       }
-      for (const call of toolCalls) {
-        const name = call?.function?.name;
-        const args = parseArguments(call);
+      // The reply goes back whole, so the model keeps its own reasoning. The
+      // SDK has already answered calls to unknown tools or with broken JSON.
+      messages.push(...reply.responseMessages);
+      const results = [];
+      for (const call of reply.toolCalls.filter((item) => !item.invalid)) {
+        const { toolCallId, toolName, input } = call;
         let output;
-        if (name === 'submit_answer') {
+        if (!isObject(input)) {
+          output = { error: 'Arguments must be a JSON object.' };
+        } else if (toolName === 'submit_answer') {
           output =
-            toolCalls.length > 1
+            reply.toolCalls.length > 1
               ? {
                   error:
                     'Read the tool results, then submit the answer in a separate turn.',
                 }
-              : args
-                ? submit(args, evidence)
-                : { error: 'Arguments must be a JSON object.' };
+              : submit(input, evidence);
           if (!output.error) return report(output);
-        } else if (
-          !tools.some((tool) => tool.function.name === name) ||
-          !args
-        ) {
-          output = { error: 'Unknown tool or arguments that are not JSON.' };
         } else if (calls >= budget.calls) {
           output = { error: 'The tool budget is spent. Call submit_answer.' };
         } else {
           calls++;
           let result;
           try {
-            result = invoke(name, args);
+            result = invoke(toolName, input);
           } catch {
             result = { error: 'Invalid arguments or an unknown dataset id.' };
           }
           const ref = `E${evidence.length + 1}`;
-          evidence.push({ ref, tool: name, input: args, output: result });
+          evidence.push({ ref, tool: toolName, input, output: result });
           output = { evidence: ref, ...result };
         }
-        messages.push({
-          role: 'tool',
-          tool_call_id: call.id,
-          content: JSON.stringify(output),
+        results.push({
+          type: 'tool-result',
+          toolCallId,
+          toolName,
+          output: { type: 'json', value: output },
         });
       }
+      if (results.length) messages.push({ role: 'tool', content: results });
     }
     return report({ error: 'agent_budget' });
   }
 
-  return { model: meta.harness.model, verify, run, inspect };
+  return { models: models.MODELS, verify: models.verifyInference, run, inspect };
 }

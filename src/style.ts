@@ -53,9 +53,10 @@ export function createNormalizer() {
     // An en dash between digits is a range and becomes a hyphen; any other dash becomes a comma.
     if (char === EN_DASH && !pendingSpace && /\d/.test(last)) return "-";
     if (char === EM_DASH || char === EN_DASH) {
+      const repeated = afterDash;
       pendingSpace = "";
       afterDash = true;
-      return ",";
+      return repeated ? "" : ",";
     }
     if (afterDash && char === " ") return "";
     if (EMOJI.test(char) || (CONTROL.test(char) && char !== "\n" && char !== "\t")) return "";
@@ -101,6 +102,12 @@ export function createNormalizer() {
       return rest;
     },
   };
+}
+
+/** The normalizer over a finished text, for answers that arrive whole as tool input, where a model may escape a quote twice. */
+export function plainText(text: string): string {
+  const normalizer = createNormalizer();
+  return (normalizer.write(text.replaceAll('\\"', '"')) + normalizer.end()).trim();
 }
 
 /**

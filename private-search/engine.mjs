@@ -62,10 +62,11 @@ function search(catalog, query) {
 
 // Validate the attachment at the room boundary. Only the agent's tools can
 // inspect it, and only their released aggregates enter model messages.
-function inspectDataset(listings, input, agent) {
+function inspectDataset(listings, input, agent, signal) {
   const withSample = Object.hasOwn(input, 'rows');
   requireShape(input, [
     'op',
+    'model',
     'datasetId',
     'text',
     'history',
@@ -86,23 +87,36 @@ function inspectDataset(listings, input, agent) {
   if (!item) return { error: 'dataset_unavailable' };
   if (withSample && !item.rows?.length) return { error: 'no_rows' };
   const sample = withSample ? distinctRows(input.rows, true) : null;
-  if (!agent) return { error: 'agent_unavailable' };
-  return agent.inspect(item, input.text.trim(), input.history, sample);
+  return agent.inspect(
+    item,
+    input.text.trim(),
+    input.history,
+    sample,
+    pickModel(agent, input.model),
+    signal,
+  );
 }
 
-// What the page shows before a search: the session's catalog, and the model
-// enclave as this room verified it, which the browser cannot check itself.
-async function roomStatus(catalog, { indexAgent }) {
+// Only a model on the measured list may answer.
+function pickModel(agent, id) {
+  const model = agent.models.find((offered) => offered.id === id);
+  requireValid(model);
+  return model;
+}
+
+// What the page shows before a search: the session's catalog, the models the
+// agent can use, and the model enclave as this room verified it, which the
+// browser cannot check itself.
+async function roomStatus(catalog, agent) {
   return {
     datasets: catalog.length,
     withRows: catalog.filter((item) => item.rows?.length).length,
-    model: indexAgent
-      ? await indexAgent.verify()
-      : { error: 'agent_unavailable' },
+    models: agent.models,
+    inference: await agent.verify(),
   };
 }
 
-export function runQuery(catalog, input, services = {}) {
+export function runQuery(catalog, input, agent, signal) {
   requireValid(Array.isArray(catalog) && catalog.length <= 10_000);
   requireValid(
     input &&
@@ -132,14 +146,17 @@ export function runQuery(catalog, input, services = {}) {
     /^(?:product|combined|demo)_/.test(id),
   );
   if (input.op === 'inspect')
-    return inspectDataset(listings, input, services.indexAgent);
+    return inspectDataset(listings, input, agent, signal);
   if (input.op === 'status') {
     requireShape(input, ['op']);
-    return roomStatus(listings, services);
+    return roomStatus(listings, agent);
   }
-  requireShape(input, ['op', 'text']);
+  requireShape(input, ['op', 'model', 'text']);
   normalize(input.text, 1000);
-  return services.indexAgent
-    ? services.indexAgent.run(listings, input.text.trim())
-    : { error: 'agent_unavailable' };
+  return agent.run(
+    listings,
+    input.text.trim(),
+    pickModel(agent, input.model),
+    signal,
+  );
 }

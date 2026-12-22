@@ -65,7 +65,7 @@ function metadata(item) {
   return { id, title, supplier, description };
 }
 
-export function createRoom(policy, clock = Date.now, services = {}) {
+export function createRoom(policy, clock = Date.now, agent = null) {
   const { origin } = policy;
   check(new URL(origin).origin === origin);
   const issuer = publicKey(policy.issuer);
@@ -127,7 +127,7 @@ export function createRoom(policy, clock = Date.now, services = {}) {
     return { accepted: true };
   }
 
-  function handle(body) {
+  function handle(body, signal) {
     prune();
     const now = clock();
     if (body.grant) {
@@ -166,7 +166,7 @@ export function createRoom(policy, clock = Date.now, services = {}) {
       const rows = snapshots.get(item.id)?.rows;
       return rows?.length ? { ...item, rows } : item;
     });
-    return runQuery(catalog, body.input, services);
+    return runQuery(catalog, body.input, agent, signal);
   }
   return { provision, handle, prune };
 }

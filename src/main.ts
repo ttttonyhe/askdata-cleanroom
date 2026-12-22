@@ -5,9 +5,9 @@ import { z } from "zod";
 import { createPrivateSearch } from "../private-search/http.mjs";
 import { answer } from "./agent.ts";
 import { embedderLoaded, loadEmbedder } from "./embedder.ts";
-import { verifyInference } from "./models.ts";
+import * as models from "./models.ts";
 import { busy, connect, connected, roomState } from "./room.ts";
-import { LIMITS, PORT, SELLER_TOKEN_SHA256 } from "./settings.ts";
+import { INFERENCE, LIMITS, PORT, SELLER_TOKEN_SHA256 } from "./settings.ts";
 import { compare, CompareInput, type CompareEvent } from "./similarity.ts";
 
 class HttpError extends Error {
@@ -65,8 +65,8 @@ const tokenMatches = (token: string) =>
 let asking = 0;
 let comparing = 0;
 
-// Private search shares this enclave and its inference key, but none of the seller's database state.
-const privateSearch = createPrivateSearch(process.env.TINFOIL_API_KEY);
+// Private search shares this enclave and its models, but none of the seller's database state.
+const privateSearch = createPrivateSearch(models);
 
 async function status(): Promise<unknown> {
   const { state, code } = roomState();
@@ -78,12 +78,17 @@ async function status(): Promise<unknown> {
     probes: room?.probes ?? null,
     connected_at: room?.connectedAt ?? null,
     embedder_loaded: embedderLoaded(),
-    inference: await verifyInference(),
+    models: models.MODELS,
+    inference: await models.verifyInference(),
   };
 }
 
 const SellerConnect = z.object({ token: z.string().min(1).max(256), database_url: z.string().url().max(2048) });
-const Ask = z.object({ messages: z.array(z.unknown()).min(1).max(LIMITS.askMessages), last_seq: z.number().int().min(0).max(1_000_000).default(0) });
+const Ask = z.object({
+  messages: z.array(z.unknown()).min(1).max(LIMITS.askMessages),
+  last_seq: z.number().int().min(0).max(1_000_000).default(0),
+  model: z.string().max(64).default(INFERENCE.agentModel),
+});
 
 async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
   const path = new URL(request.url ?? "/", "http://room").pathname;
@@ -123,13 +128,15 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       const signal = abandoned(response);
       try {
         const body = parse(Ask, await readJson(request, LIMITS.askBytes));
+        const model = models.MODELS.find((offered) => offered.id === body.model);
+        if (!model) throw new HttpError(400, "unknown_model");
         const validated = await safeValidateUIMessages({ messages: body.messages });
         // Only what the page sends: text from the user and the assistant. A caller's system message would sit beside the
         // room's own instructions, and a file part would have the model library fetch its URL from inside the room.
         const foreign = (message: UIMessage) =>
           (message.role !== "user" && message.role !== "assistant") || message.parts.some((part) => part.type !== "text");
         if (!validated.success || validated.data.some(foreign)) throw new HttpError(400, "bad_messages");
-        await answer(room, validated.data, body.last_seq, response, signal);
+        await answer(room, validated.data, body.last_seq, model, response, signal);
       } finally {
         asking -= 1;
       }
@@ -188,4 +195,4 @@ void loadEmbedder().then(
   () => console.log("embedder loaded"),
   () => console.log("embedder failed to load"),
 );
-void verifyInference();
+void models.verifyInference();

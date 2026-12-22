@@ -5,15 +5,15 @@ version: 0.3.0
 description: >-
   Rank public datasets or answer follow-up questions about a selected dataset and the buyer's sample.
   The room runs the tools and sends only listing metadata and permitted aggregate
-  counts to the attested Tinfoil model alongside the query. Each result cites its evidence.
+  counts to the buyer's chosen model alongside the query. Each result cites its evidence.
 maturity: experimental
 visibility: internal
 owners: []
 harness:
-  default: tinfoil                # The room encrypts model calls to an attested Tinfoil enclave.
-  allowed: [tinfoil]
-  model: gpt-oss-120b
+  default: tinfoil                # The room encrypts these calls to an attested Tinfoil enclave.
+  allowed: [tinfoil, anthropic, openai]   # src/models.ts lists the models.
   reasoning_effort: low           # Keep time available for tool calls within the search budget.
+  # Closed models get tool_choice auto and a larger output limit instead of the next two.
   tool_choice: required           # every turn is a tool call, so an answer can only arrive through submit_answer
   max_output_tokens: 1600
   session_policy: tools-only

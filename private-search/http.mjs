@@ -18,16 +18,15 @@ async function read(req) {
 
 // The shim terminates EHBP, so these bodies arrive in plaintext inside the
 // enclave. src/main.ts hands this handler POST /api/room from buyers and
-// POST /api/provision from sellers. The trust policy is measured with the image.
-export function createPrivateSearch(apiKey) {
+// POST /api/provision from sellers. The trust policy is measured with the image,
+// and so is the list of models, which src/models.ts shares with Ask (TEE).
+export function createPrivateSearch(models) {
   const policy = JSON.parse(
     readFileSync(new URL('./policy.json', import.meta.url), 'utf8'),
   );
   if (!policy.origin.startsWith('https://'))
     throw new Error('HTTPS origin required');
-  const room = createRoom(policy, Date.now, {
-    indexAgent: createIndexAgent({ apiKey }),
-  });
+  const room = createRoom(policy, Date.now, createIndexAgent({ models }));
   setInterval(room.prune, 30000).unref();
   let active = 0;
   return async function handle(req, res) {
@@ -51,9 +50,15 @@ export function createPrivateSearch(apiKey) {
     )
       return refuse();
     active++;
+    // A buyer who leaves frees the slot and stops paying for model calls.
+    const gone = new AbortController();
+    res.once('close', () => gone.abort());
     try {
       const body = await read(req);
-      reply(200, buyer ? await room.handle(body) : room.provision(body));
+      reply(
+        200,
+        buyer ? await room.handle(body, gone.signal) : room.provision(body),
+      );
     } catch {
       refuse();
     } finally {

@@ -13,6 +13,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@ai-sdk/anthropic": "4.0.113",
+    "@ai-sdk/openai": "4.0.128",
     "@ai-sdk/openai-compatible": "3.0.98",
     "@huggingface/transformers": "4.3.2",
     "ai": "7.0.187",
