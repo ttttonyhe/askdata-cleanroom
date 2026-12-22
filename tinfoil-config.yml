@@ -7,7 +7,6 @@ networks:
   egress:
     egress: allowlist
     allow:
-      - atc.tinfoil.sh
       - inference.tinfoil.sh
       - aws-1-ca-central-1.pooler.supabase.com
       - discovery-api.intern-ai.org.cn

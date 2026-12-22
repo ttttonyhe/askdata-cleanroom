@@ -9,7 +9,7 @@ export const DATASET_ID = "voiceassistant-100k";
 export const SELLER_TOKEN_SHA256 = "80c8bcad262d1c2b756950fd7b05899d227a6fc6bf81fe95591d5e8869b3e732";
 
 export const INFERENCE = {
-  enclaveURL: "https://inference.tinfoil.sh",
+  host: "inference.tinfoil.sh",
   configRepo: "tinfoilsh/confidential-model-router",
   baseURL: "https://inference.tinfoil.sh/v1/",
   agentModel: "gpt-oss-120b",

@@ -19,7 +19,7 @@
     "@huggingface/transformers": "4.3.2",
     "ai": "7.0.187",
     "postgres": "4.2.0",
-    "tinfoil": "1.4.0",
+    "tinfoil": "2.1.0",
     "yaml": "2.8.2",
     "zod": "4.6.7"
   },
