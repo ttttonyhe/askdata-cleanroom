@@ -1,6 +1,6 @@
-# Browsers and sellers check the enclave against the repository's latest release, and Tinfoil moves that mark only while
-# its GitHub App is connected. Without the App, push live-<version>, such as live-v0.1.8, once the instance runs it. The
-# tag may sit on any commit that has this file, because only its name picks the release.
+# Browsers and sellers accept a release only while Tinfoil vouches for it, which it does for the release GitHub marks
+# latest. Push live-<version>, such as live-v0.1.9, before the instance switches to it. The live release stays accepted
+# for up to a week. The tag may sit on any commit that has this file, because only its name picks the release.
 
 name: Mark the live release as latest
 
