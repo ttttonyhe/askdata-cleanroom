@@ -3,42 +3,42 @@ import { createAnthropic, type AnthropicLanguageModelOptions } from "@ai-sdk/ant
 import { createOpenAI, type OpenAILanguageModelResponsesOptions } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import type { generateText } from "ai";
-import { SecureClient } from "tinfoil";
+import { EnclaveHTTPClient, type MeasurementJSON, type VerificationReport } from "tinfoil";
 import { GATEWAY_URL, INFERENCE } from "./settings.ts";
-
-const HOST = new URL(INFERENCE.enclaveURL).host;
 
 const ATTESTATION_MS = 15_000;
 
-/** Refuses any router but the pinned one on every check, including the one the SDK runs after a key rotation. */
-class Router extends SecureClient {
-  override async ready(): Promise<void> {
-    // The SDK asks for the attestation without a deadline and ignores a caller's abort signal until it has one.
-    const expiry = Promise.withResolvers<never>();
-    const timer = setTimeout(() => expiry.reject(new Error("the router's attestation timed out")), ATTESTATION_MS);
-    await Promise.race([super.ready(), expiry.promise]).finally(() => clearTimeout(timer));
+let opening: Promise<EnclaveHTTPClient> | null = null;
 
-    const doc = this.getVerificationDocument();
-    if (doc.securityVerified && doc.configRepo === INFERENCE.configRepo && doc.enclaveHost === HOST && doc.hpkePublicKey) return;
-    this.reset();
-    throw new Error("the inference router is not the pinned one");
-  }
+/**
+ * The client of the model router with the report of its check, which passed before a prompt can go out. The host is
+ * pinned, so the egress allowlist can name it, and the SDK encrypts every body to the key that the check proved.
+ */
+async function router(): Promise<{ client: EnclaveHTTPClient; report: VerificationReport }> {
+  const signal = AbortSignal.timeout(ATTESTATION_MS);
+  // A failed opening leaves no client behind, so the next call opens one.
+  opening ??= EnclaveHTTPClient.create(
+    INFERENCE.host,
+    { kind: "repoPin", repo: INFERENCE.configRepo },
+    { transport: { kind: "ehbp" }, signal },
+  ).catch((error: unknown) => {
+    opening = null;
+    throw error;
+  });
+
+  const client = await opening;
+  return { client, report: await client.ensureVerified({ signal }) };
 }
 
-// The enclave host is pinned, so the egress allowlist can name it; the SDK verifies its attestation before any prompt
-// leaves this enclave and encrypts every body to the verified key. A fresh cache secret per boot also keeps the SDK
-// from writing one under the read-only home directory.
-const client = new Router({
-  enclaveURL: INFERENCE.enclaveURL,
-  configRepo: INFERENCE.configRepo,
-  userCacheSecret: randomBytes(32).toString("hex"),
-});
+// The router keeps one prompt cache per secret, so nobody else's requests can time what was asked here.
+const cacheSecret = randomBytes(32).toString("hex");
 
 export const tinfoil = createOpenAICompatible({
   name: "tinfoil",
   baseURL: INFERENCE.baseURL,
   apiKey: process.env.TINFOIL_API_KEY ?? "",
-  fetch: client.fetch,
+  fetch: async (input, init) => (await router()).client.fetch(input, init),
+  transformRequestBody: (body) => ({ ...body, user_cache_secret: cacheSecret }),
   supportsStructuredOutputs: true,
 });
 
@@ -77,7 +77,7 @@ const outside = (maker: ModelInfo["maker"], tier: NonNullable<ModelInfo["tier"]>
 
 /** The models a buyer may pick for the agent, the default first. Without the gateway's key only the enclave's own is offered. */
 export const MODELS: readonly ModelInfo[] = [
-  { id: INFERENCE.agentModel, name: INFERENCE.agentModel, maker: "OpenAI", tier: null, enclave: true, endpoint: HOST },
+  { id: INFERENCE.agentModel, name: INFERENCE.agentModel, maker: "OpenAI", tier: null, enclave: true, endpoint: INFERENCE.host },
   ...(gatewayKey
     ? [
         outside("Anthropic", "flagship", "claude-fable-5-2", "Claude Fable 5.2"),
@@ -121,24 +121,26 @@ export type InferenceCheck = {
   encryption_key: string | null;
 };
 
+const launch = (measured?: MeasurementJSON) => (measured?.platform === "sev-snp" && measured.launch) || null;
+
 /**
- * What this enclave verified about the model's enclave, read on every call: ready() is cached until the SDK re-attests
- * after a key rotation, so the page always sees the release the prompts go to now.
+ * What this enclave verified about the model's enclave, read on every call: the check is cached until it expires or the
+ * router's key changes, so the page always sees the release the prompts go to now.
  */
 export async function verifyInference(): Promise<InferenceCheck> {
-  const ready = await client.ready().then(
-    () => true,
-    () => false,
+  const report = await router().then(
+    (checked) => checked.report,
+    () => null,
   );
-  const doc = client.getVerificationDocument();
+  const facts = report?.toJSON().verified_facts;
   return {
-    verified: ready && doc.securityVerified,
+    verified: report !== null,
     repo: INFERENCE.configRepo,
-    host: (ready && doc.enclaveHost) || null,
-    release_tag: (ready && doc.releaseTag) || null,
-    release_digest: (ready && doc.releaseDigest) || null,
-    code_measurement: (ready && doc.codeFingerprint) || null,
-    measurement: (ready && doc.enclaveFingerprint) || null,
-    encryption_key: (ready && doc.hpkePublicKey) || null,
+    host: report && INFERENCE.host,
+    release_tag: facts?.code_tag ?? null,
+    release_digest: facts?.code_digest ?? null,
+    code_measurement: launch(facts?.code_measurement),
+    measurement: launch(facts?.enclave_measurement),
+    encryption_key: report?.verifiedFacts?.hpkePublicKey ?? null,
   };
 }

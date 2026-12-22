@@ -29,7 +29,7 @@ The seller's credential never touches the platform. The seller's client verifies
 ## Hardening
 
 - The entrypoint starts node with an empty environment plus the two model keys it needs, so per-instance variables the measurement does not cover, such as `NODE_OPTIONS`, cannot change the program. The health check runs the same way.
-- Outbound traffic is limited to Tinfoil's attestation and inference hosts, the closed models' gateway and the seller's database pooler. The database certificate is checked against Supabase's root, which ships in `certs/`.
+- Outbound traffic is limited to Tinfoil's inference host, the closed models' gateway and the seller's database pooler. The database certificate is checked against Supabase's root, which ships in `certs/`.
 - The seller token's hash and every limit are constants in `src/settings.ts`, measured with the image. The allowed browser origins and paths are in `tinfoil-config.yml`, which is measured too.
 - The agent's SQL runs read only as `askdata_room_reader`, which reads this dataset's `data` table and nothing else, with a 15 second timeout. A query that calls `set_config` or a function that runs a query string is refused, because either could undo those limits from inside one SELECT.
 - HTTP errors leave the enclave as fixed codes. A SQL syntax or name error, SQLSTATE class 42, returns its first line to the agent so it can fix the query; other database errors are withheld because they can quote row values. Logs never contain rows, questions or credentials.
