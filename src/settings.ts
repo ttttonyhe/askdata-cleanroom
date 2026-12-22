@@ -1,5 +1,5 @@
 // Everything that shapes what the enclave does is a constant here, so it is measured with the image. The only
-// runtime input is the inference key; the seller's database credential arrives later over an attested channel.
+// runtime inputs are the two inference keys; the seller's database credential arrives later over an attested channel.
 
 export const PORT = 8080;
 
@@ -15,6 +15,10 @@ export const INFERENCE = {
   agentModel: "gpt-oss-120b",
   labelModel: "gpt-oss-120b",
 } as const;
+
+// Closed models run outside the enclave, behind one gateway that speaks OpenAI's Responses API and Anthropic's Messages
+// API. Their providers are trusted, not attested: prompts reach them over ordinary TLS.
+export const GATEWAY_URL = "https://discovery-api.intern-ai.org.cn/v1";
 
 export const EMBEDDING_MODEL = "onnx-community/embeddinggemma-2-ONNX";
 export const EMBEDDING_MAX_TOKENS = 512;

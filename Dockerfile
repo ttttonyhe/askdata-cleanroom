@@ -18,8 +18,8 @@ COPY src src
 COPY private-search private-search
 USER 1000:1000
 # Fail the build instead of the boot when the private search trust policy or its SKILL is malformed.
-RUN node -e "import('/app/private-search/http.mjs').then((m) => m.createPrivateSearch(''))"
+RUN node -e "Promise.all([import('/app/private-search/http.mjs'), import('/app/src/models.ts')]).then(([room, models]) => room.createPrivateSearch(models))"
 EXPOSE 8080
 # env -i drops every variable the measured config did not name, so unmeasured instance variables such as
 # NODE_OPTIONS never reach node; SIGUSR1 would otherwise open an inspector inside the enclave.
-ENTRYPOINT ["/bin/sh", "-c", "exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp TINFOIL_API_KEY=\"$TINFOIL_API_KEY\" /usr/local/bin/node --disable-sigusr1 /app/src/main.ts"]
+ENTRYPOINT ["/bin/sh", "-c", "exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp TINFOIL_API_KEY=\"$TINFOIL_API_KEY\" MODEL_GATEWAY_KEY=\"$MODEL_GATEWAY_KEY\" /usr/local/bin/node --disable-sigusr1 /app/src/main.ts"]

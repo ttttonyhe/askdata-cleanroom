@@ -12,6 +12,7 @@ export default tseslint.config(
         console: "readonly",
         Buffer: "readonly",
         URL: "readonly",
+        AbortController: "readonly",
         AbortSignal: "readonly",
         setTimeout: "readonly",
         clearTimeout: "readonly",
