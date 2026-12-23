@@ -1,4 +1,5 @@
 import { distinctRows, normalize, requireValid } from './gate.mjs';
+import { assess, review } from './quality.mjs';
 
 // The caller supplies one already-authorized snapshot. Nothing in a query
 // chooses a URL, opens a connection or changes the snapshot.
@@ -116,7 +117,31 @@ async function roomStatus(catalog, agent) {
   };
 }
 
-export function runQuery(catalog, input, agent, signal) {
+// Draws random rows of one dataset or of the buyer's own column and measures
+// that whole column, or has the enclave's model review rows of such a draw.
+function checkQuality(listings, input, { classify, models }, signal) {
+  const draw = input.op === 'quality';
+  requireValid(input.source === 'seller' || input.source === 'buyer');
+  const seller = input.source === 'seller';
+  requireShape(input, [
+    'op',
+    'source',
+    ...(seller ? ['datasetId'] : []),
+    ...(draw ? ['size'] : []),
+    ...(!draw || !seller ? ['rows'] : []),
+  ]);
+  const item = listings.find((entry) => entry.id === input.datasetId);
+  if (seller) {
+    requireValid(item);
+    if (!item.rows?.length) return { error: 'no_rows' };
+  }
+  return draw
+    ? assess(item, input, classify)
+    : review(item, input, models, signal);
+}
+
+// The signal ends the model calls of a buyer who has left.
+export function runQuery(catalog, input, services, signal) {
   requireValid(Array.isArray(catalog) && catalog.length <= 10_000);
   requireValid(
     input &&
@@ -141,16 +166,19 @@ export function runQuery(catalog, input, agent, signal) {
   }
   // Even a broader organization grant must not expose private placements
   // to the public-index agent or its model.
-  requireValid(['status', 'agent', 'inspect'].includes(input.op));
   const listings = catalog.filter(({ id }) =>
     /^(?:product|combined|demo)_/.test(id),
   );
+  if (input.op === 'quality' || input.op === 'review')
+    return checkQuality(listings, input, services, signal);
+  const { agent } = services;
   if (input.op === 'inspect')
     return inspectDataset(listings, input, agent, signal);
   if (input.op === 'status') {
     requireShape(input, ['op']);
     return roomStatus(listings, agent);
   }
+  requireValid(input.op === 'agent');
   requireShape(input, ['op', 'model', 'text']);
   normalize(input.text, 1000);
   return agent.run(

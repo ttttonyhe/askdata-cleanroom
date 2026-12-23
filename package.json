@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node src/main.ts",
     "fetch-model": "node scripts/fetch-model.ts",
+    "fetch-classifier": "node private-search/fetch-classifier.mjs",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit"
   },

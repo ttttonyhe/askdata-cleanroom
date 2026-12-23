@@ -9,12 +9,12 @@ import { parse } from 'yaml';
 import { plainText } from '../src/style.ts';
 import { compareDistinct } from './comparison.mjs';
 import {
-  K,
   SUPPRESSED,
-  distinctRows,
+  approvedRows,
+  disclosedSize,
+  discloses,
   fraction,
   normalize,
-  releasable,
   requireValid,
 } from './gate.mjs';
 
@@ -67,12 +67,11 @@ function countTerms(rows, terms) {
   requireValid(Array.isArray(terms) && terms.length >= 1 && terms.length <= 4);
   return terms.map((term) => {
     const needle = normalize(term, 60);
-    let count = 0;
-    for (const row of rows) if (row.includes(needle)) count++;
+    const group = new Set([...rows.all].filter((row) => row.includes(needle)));
     return {
       term: needle,
-      matchingRows: releasable(count, rows.size)
-        ? fraction(count, rows.size)
+      matchingRows: discloses(rows, group)
+        ? fraction(group.size, rows.all.size)
         : SUPPRESSED,
     };
   });
@@ -144,13 +143,13 @@ const TOOLS = {
       const rows = view.rows(item);
       return {
         ...listing(item),
-        approvedRows: !rows ? 'none' : rows.size < K ? SUPPRESSED : rows.size,
+        approvedRows: rows ? (disclosedSize(rows) ?? SUPPRESSED) : 'none',
       };
     },
   },
   count_rows: {
     description:
-      'For each term separately, count the distinct approved rows of one dataset that contain it, ignoring case. A count that would describe fewer than five rows on either side comes back withheld.',
+      'For each term separately, count the distinct approved rows of one dataset that contain it, ignoring case. A count comes back withheld when fewer than five of the rows the buyer cannot read are on either side of it.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -217,8 +216,7 @@ function openView(catalog) {
     },
     rows(item) {
       if (!item.rows?.length) return null;
-      if (!cache.has(item.id))
-        cache.set(item.id, distinctRows(item.rows, false));
+      if (!cache.has(item.id)) cache.set(item.id, approvedRows(item));
       return cache.get(item.id);
     },
   };
@@ -482,7 +480,13 @@ export function createIndexAgent({ models, skill = loadSkill() }) {
         requireValid(name === 'count_rows');
         return {
           sellerCounts: countTerms(view.rows(item), args.terms),
-          ...(sample && { buyerCounts: countTerms(sample, args.terms) }),
+          // The model never reads the attachment, so all of it is hidden.
+          ...(sample && {
+            buyerCounts: countTerms(
+              { all: sample, hidden: sample },
+              args.terms,
+            ),
+          }),
         };
       },
       submit({ answer }, evidence) {
@@ -559,6 +563,7 @@ export function createIndexAgent({ models, skill = loadSkill() }) {
       turns++;
       const timeout = AbortSignal.timeout(left);
       let reply = null;
+      let failed = false;
       try {
         reply = await generateText({
           ...models.callSettings(model, wanted),
@@ -573,13 +578,15 @@ export function createIndexAgent({ models, skill = loadSkill() }) {
       } catch (error) {
         if (timeout.aborted) break;
         // Nothing of the error leaves the room, because it can quote a prompt.
-        if (!ToolChoiceViolationError.isInstance(error))
-          return report({ error: 'model_unavailable' });
+        failed = !ToolChoiceViolationError.isInstance(error);
       }
-      if (model.enclave) {
+      // A failed call needs this check too, or the page would go on showing
+      // the last proof.
+      if (model.enclave && !signal.aborted) {
         inference = await models.verifyInference();
         if (!inference.verified) return report({ error: 'model_unavailable' });
       }
+      if (failed || signal.aborted) return report({ error: 'model_unavailable' });
       if (reply?.finishReason === 'content-filter')
         return report({ error: 'model_refused' });
       if (!reply?.toolCalls.length) {

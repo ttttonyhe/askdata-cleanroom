@@ -65,7 +65,7 @@ function metadata(item) {
   return { id, title, supplier, description };
 }
 
-export function createRoom(policy, clock = Date.now, agent = null) {
+export function createRoom(policy, clock, services) {
   const { origin } = policy;
   check(new URL(origin).origin === origin);
   const issuer = publicKey(policy.issuer);
@@ -92,7 +92,7 @@ export function createRoom(policy, clock = Date.now, agent = null) {
     check(key);
     const now = clock();
     const grant = readSigned(body, key, 'seller-v1', origin, now);
-    const { id, rows } = grant;
+    const { id, rows, reviewIndices = [] } = grant;
     check(id === body.id && Array.isArray(rows) && rows.length <= 10000);
     check(!snapshots.has(id) || snapshots.get(id).iat < grant.iat);
     let chars = 0;
@@ -113,13 +113,33 @@ export function createRoom(policy, clock = Date.now, agent = null) {
       chars += Math.max(row.length, normalized.length);
     }
     check(chars <= 2000000);
+    // Only the seller may authorize verbatim display and model review.
+    // An aggregate-only grant has no review pool.
+    check(
+      Array.isArray(reviewIndices) &&
+        reviewIndices.length <= 200 &&
+        new Set(reviewIndices).size === reviewIndices.length,
+    );
+    const previews = reviewIndices.map((index) => {
+      check(Number.isSafeInteger(index) && index >= 0 && index < rows.length);
+      const row = rows[index];
+      check(
+        row.length <= 2000 &&
+          row.normalize('NFKC').toLowerCase().length <= 2000,
+      );
+      return row;
+    });
     const total = [...snapshots.values()].reduce(
       (sum, item) => sum + item.chars,
       0,
     );
     check(total - (snapshots.get(id)?.chars ?? 0) + chars <= 32000000);
+    const cleared = new Set(reviewIndices);
     snapshots.set(id, {
-      rows,
+      // The previews come first, so what one of them counts as never depends
+      // on a row that a buyer cannot read.
+      rows: [...previews, ...rows.filter((_, i) => !cleared.has(i))],
+      previews,
       chars,
       iat: grant.iat,
       until: grant.iat + 3600000,
@@ -163,10 +183,12 @@ export function createRoom(policy, clock = Date.now, agent = null) {
     if (!session) return { error: 'session_expired' };
     if (--session.remaining === 0) sessions.delete(body.token);
     const catalog = session.catalog.map((item) => {
-      const rows = snapshots.get(item.id)?.rows;
-      return rows?.length ? { ...item, rows } : item;
+      const snapshot = snapshots.get(item.id);
+      if (!snapshot?.rows.length) return item;
+      const { rows, previews } = snapshot;
+      return { ...item, rows, previews };
     });
-    return runQuery(catalog, body.input, agent, signal);
+    return runQuery(catalog, body.input, services, signal);
   }
   return { provision, handle, prune };
 }

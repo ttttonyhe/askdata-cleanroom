@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 
+import { loadClassifier } from './classifier.mjs';
 import { createIndexAgent } from './index-agent.mjs';
 import { createRoom } from './room.mjs';
 
@@ -26,7 +27,11 @@ export function createPrivateSearch(models) {
   );
   if (!policy.origin.startsWith('https://'))
     throw new Error('HTTPS origin required');
-  const room = createRoom(policy, Date.now, createIndexAgent({ models }));
+  const room = createRoom(policy, Date.now, {
+    agent: createIndexAgent({ models }),
+    classify: loadClassifier(),
+    models,
+  });
   setInterval(room.prune, 30000).unref();
   let active = 0;
   return async function handle(req, res) {

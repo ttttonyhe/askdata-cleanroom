@@ -19,7 +19,8 @@ async function router(): Promise<{ client: EnclaveHTTPClient; report: Verificati
   // A failed opening leaves no client behind, so the next call opens one.
   opening ??= EnclaveHTTPClient.create(
     INFERENCE.host,
-    { kind: "repoPin", repo: INFERENCE.configRepo },
+    // Tinfoil owns this name on GitHub and in its own registry, and is moving its releases from the first to the second.
+    { kind: "eitherPin", repo: INFERENCE.configRepo, project: INFERENCE.configRepo },
     { transport: { kind: "ehbp" }, signal },
   ).catch((error: unknown) => {
     opening = null;
@@ -133,6 +134,7 @@ export async function verifyInference(): Promise<InferenceCheck> {
     () => null,
   );
   const facts = report?.toJSON().verified_facts;
+  const keys = report?.verifiedFacts;
   return {
     verified: report !== null,
     repo: INFERENCE.configRepo,
@@ -141,6 +143,7 @@ export async function verifyInference(): Promise<InferenceCheck> {
     release_digest: facts?.code_digest ?? null,
     code_measurement: launch(facts?.code_measurement),
     measurement: launch(facts?.enclave_measurement),
-    encryption_key: report?.verifiedFacts?.hpkePublicKey ?? null,
+    // The SDK seals to the post-quantum key when the enclave has one.
+    encryption_key: keys?.hpkePQPublicKey ?? keys?.hpkePublicKey ?? null,
   };
 }

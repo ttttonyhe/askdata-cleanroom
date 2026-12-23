@@ -1,6 +1,7 @@
 // The release rule every answer from the room follows. A count leaves only
 // when at least K distinct rows stand behind it and at least K others do not,
-// so neither side of a group isolates a few rows.
+// so neither side of a group isolates a few rows. discloses() applies it to
+// the rows a seller has not cleared for reading.
 export const K = 5;
 export const SUPPRESSED =
   'Withheld under the five-distinct-row minimum for each group.';
@@ -25,22 +26,49 @@ export function normalize(value, limit, allowBlank = false) {
   return text;
 }
 
-export function distinctRows(rows, buyer) {
+export function normalizedRows(rows, buyer) {
   requireValid(Array.isArray(rows) && rows.length <= (buyer ? 500 : 10_000));
   if (buyer) requireValid(rows.length > 0);
-  const unique = new Set();
+  const normalized = [];
   let remaining = buyer ? 1_000_000 : 2_000_000;
   for (const row of rows) {
     const text = normalize(row, buyer ? 2000 : 8192);
     remaining -= Math.max(text.length, row.length);
     requireValid(remaining >= 0);
-    unique.add(text);
+    normalized.push(text);
   }
-  return unique;
+  return normalized;
+}
+
+export function distinctRows(rows, buyer) {
+  return new Set(normalizedRows(rows, buyer));
 }
 
 export function releasable(count, size) {
   return count >= K && size - count >= K;
+}
+
+// A seller's distinct rows. A buyer can read the previews but not the hidden
+// ones, and once every row is a preview, the dataset is open.
+export function approvedRows({ rows = [], previews = [] }) {
+  const all = distinctRows(rows, false);
+  const readable = distinctRows(previews, false);
+  return {
+    all,
+    previews: readable,
+    hidden: all.difference(readable),
+    open: rows.length === previews.length,
+  };
+}
+
+// A buyer can subtract the previews from a count over all rows. So the rule
+// judges the hidden rows alone, and an open dataset has nothing to withhold.
+export function discloses({ hidden, open }, group) {
+  return open || releasable(group.intersection(hidden).size, hidden.size);
+}
+
+export function disclosedSize({ all, hidden, open }) {
+  return open || hidden.size >= K ? all.size : null;
 }
 
 export function fraction(count, size) {
