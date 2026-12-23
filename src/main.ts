@@ -1,16 +1,41 @@
+// The enclave's server. Ask (TEE) answers buyers of the dataset whose seller has connected a database. Private search
+// answers buyers of the public catalog from the rows that sellers send in.
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { safeValidateUIMessages, type UIMessage } from "ai";
 import { z } from "zod";
-import { createPrivateSearch } from "../private-search/http.mjs";
-import { answer } from "./agent.ts";
-import { embedderLoaded, loadEmbedder } from "./embedder.ts";
-import * as models from "./models.ts";
-import { busy, connect, connected, roomState } from "./room.ts";
-import { INFERENCE, LIMITS, PORT, SELLER_TOKEN_SHA256 } from "./settings.ts";
-import { compare, CompareInput, type CompareEvent } from "./similarity.ts";
+import { streamAnswer } from "./ask/answer.ts";
+import { compare, Sample } from "./ask/compare.ts";
+import { embedderLoaded, loadEmbedder } from "./ask/embedder.ts";
+import { connectedSeller, connectSeller, sellerStatus, type Seller } from "./ask/seller.ts";
+import { check, places } from "./helpers.ts";
+import { ENCLAVE_MODEL, modelById, MODELS, verifyInference } from "./models.ts";
+import { ORIGIN, provision, serveBuyer } from "./search/room.ts";
 
-class HttpError extends Error {
+const PORT = 8080;
+const KB = 1024;
+const MB = 1024 * KB;
+const HEADERS = { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" };
+
+// SHA-256 of the token that lets a seller connect a database.
+const SELLER_TOKEN = Buffer.from("80c8bcad262d1c2b756950fd7b05899d227a6fc6bf81fe95591d5e8869b3e732", "hex");
+
+const Connect = z.object({ token: z.string().min(1).max(256), database_url: z.url().max(2048) });
+const Ask = z.object({
+  messages: z.array(z.unknown()).min(1).max(40),
+  last_seq: z.int().min(0).max(1_000_000).default(0),
+  model: z.string().max(64).default(ENCLAVE_MODEL.id),
+});
+
+// How many requests of a kind may be under way. Private search limits its model calls itself, and its places here bound
+// the memory its bodies take. Sellers have their own, so that busy buyers never keep their rows out.
+const asks = places(4);
+const comparisons = places(1);
+const searches = places(16);
+const deliveries = places(6);
+
+/** A reply other than 200, with a fixed code. The message of any other error can quote a row or a credential, so it stays inside. */
+class Refusal extends Error {
   readonly status: number;
   readonly code: string;
 
@@ -21,178 +46,158 @@ class HttpError extends Error {
   }
 }
 
+async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
+  const path = request.url?.split("?")[0];
+  if (request.method === "GET" && path === "/health") {
+    const ok = embedderLoaded();
+    send(response, ok ? 200 : 503, { ok });
+    return;
+  }
+  if (request.method !== "POST") throw new Refusal(405, "method_not_allowed");
+  const signal = leaving(response);
+
+  switch (path) {
+    case "/api/status":
+      await readJson(request, 16 * KB);
+      send(response, 200, { ...sellerStatus(), embedder_loaded: embedderLoaded(), models: MODELS, inference: await verifyInference() });
+      return;
+
+    case "/api/seller/connect": {
+      const { token, database_url } = parse(Connect, await readJson(request, 16 * KB));
+      // The token comes first, so only the seller can learn that a connection is in place.
+      if (!timingSafeEqual(createHash("sha256").update(token).digest(), SELLER_TOKEN)) throw new Refusal(401, "bad_token");
+      const { state } = sellerStatus();
+      if (state === "connecting" || state === "ready") {
+        send(response, 409, { state, code: "already_connected" });
+        return;
+      }
+      const result = await connectSeller(database_url);
+      send(response, result.state === "ready" ? 200 : 502, result);
+      return;
+    }
+
+    case "/api/ask": {
+      const seller = requireSeller();
+      using place = asks();
+      if (!place) throw new Refusal(429, "busy");
+      const { messages, last_seq, model: id } = parse(Ask, await readJson(request, 2 * MB));
+      const model = modelById(id);
+      if (!model) throw new Refusal(400, "unknown_model");
+      await streamAnswer(seller, { messages: await readMessages(messages), lastSeq: last_seq, model }, response, signal);
+      return;
+    }
+
+    case "/api/compare": {
+      const seller = requireSeller();
+      using place = comparisons();
+      if (!place) throw new Refusal(429, "busy");
+      const sample = parse(Sample, await readJson(request, 10 * MB));
+      response.writeHead(200, { ...HEADERS, "content-type": "application/x-ndjson" });
+      const emit = (event: unknown) => void response.write(`${JSON.stringify(event)}\n`);
+      try {
+        await compare(seller, sample, emit, signal);
+      } catch {
+        if (!signal.aborted) emit({ type: "error", code: "compare_failed" });
+      }
+      response.end();
+      return;
+    }
+
+    case "/api/room":
+    case "/api/provision": {
+      const forBuyers = path === "/api/room";
+      using place = forBuyers ? searches() : deliveries();
+      if (!place) {
+        // Nothing has run yet, so a buyer's page sends the request again. Another status would end its session.
+        send(response, forBuyers ? 200 : 429, { error: "busy" });
+        return;
+      }
+      try {
+        const { origin, "content-type": type = "" } = request.headers;
+        check(/^application\/json(?:;|$)/i.test(type) && (!origin || origin === ORIGIN));
+        const body = await readJson(request, 12 * MB);
+        send(response, 200, forBuyers ? await serveBuyer(body, signal) : provision(body));
+      } catch {
+        // Whatever was wrong, the reply is the same, so nobody can probe what the room holds.
+        send(response, 400, { error: "request_refused" });
+      }
+      return;
+    }
+
+    default:
+      throw new Refusal(404, "not_found");
+  }
+}
+
 function send(response: ServerResponse, status: number, body: unknown): void {
-  response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+  response.writeHead(status, HEADERS);
   response.end(JSON.stringify(body));
 }
 
-/** Aborts when the client leaves before the response is complete, so the model calls and loops it started stop too. */
-function abandoned(response: ServerResponse): AbortSignal {
+/** Aborts when the client leaves before its response is complete, so that the work behind it can end. */
+function leaving(response: ServerResponse): AbortSignal {
   const controller = new AbortController();
-  const leave = () => {
+  response.once("close", () => {
     if (!response.writableFinished) controller.abort();
-  };
-  if (response.destroyed) leave();
-  else response.once("close", leave);
+  });
   return controller.signal;
 }
 
 async function readJson(request: IncomingMessage, limit: number): Promise<unknown> {
-  if (Number(request.headers["content-length"] ?? 0) > limit) throw new HttpError(413, "too_large");
+  if (Number(request.headers["content-length"] ?? 0) > limit) throw new Refusal(413, "too_large");
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request as AsyncIterable<Buffer>) {
     size += chunk.length;
-    if (size > limit) throw new HttpError(413, "too_large");
+    if (size > limit) throw new Refusal(413, "too_large");
     chunks.push(chunk);
   }
   try {
     return JSON.parse(Buffer.concat(chunks).toString("utf8"));
   } catch {
-    throw new HttpError(400, "bad_json");
+    throw new Refusal(400, "bad_json");
   }
 }
 
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
-  if (!result.success) throw new HttpError(400, "bad_request");
+  if (!result.success) throw new Refusal(400, "bad_request");
   return result.data;
 }
 
-const tokenMatches = (token: string) =>
-  timingSafeEqual(createHash("sha256").update(token).digest(), Buffer.from(SELLER_TOKEN_SHA256, "hex"));
-
-let asking = 0;
-let comparing = 0;
-
-// Private search shares this enclave and its models, but none of the seller's database state.
-const privateSearch = createPrivateSearch(models);
-
-async function status(): Promise<unknown> {
-  const { state, code } = roomState();
-  const room = connected();
-  return {
-    state,
-    code,
-    dataset: room && { id: room.dataset.id, name: room.dataset.name, revision: room.dataset.revision, n_rows: room.dataset.n_rows },
-    probes: room?.probes ?? null,
-    connected_at: room?.connectedAt ?? null,
-    embedder_loaded: embedderLoaded(),
-    models: models.MODELS,
-    inference: await models.verifyInference(),
-  };
+/**
+ * The messages the page sends: text from the user and the assistant. A system message would stand beside the room's own
+ * instructions, and a file part would have the model library fetch its URL from inside the room.
+ */
+async function readMessages(messages: unknown[]): Promise<UIMessage[]> {
+  const result = await safeValidateUIMessages({ messages });
+  const isOurs = ({ role, parts }: UIMessage) => role !== "system" && parts.every(({ type }) => type === "text");
+  if (!result.success || !result.data.every(isOurs)) throw new Refusal(400, "bad_messages");
+  return result.data;
 }
 
-const SellerConnect = z.object({ token: z.string().min(1).max(256), database_url: z.string().url().max(2048) });
-const Ask = z.object({
-  messages: z.array(z.unknown()).min(1).max(LIMITS.askMessages),
-  last_seq: z.number().int().min(0).max(1_000_000).default(0),
-  model: z.string().max(64).default(INFERENCE.agentModel),
-});
-
-async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
-  const path = new URL(request.url ?? "/", "http://room").pathname;
-
-  if (request.method === "GET" && path === "/health") {
-    send(response, embedderLoaded() ? 200 : 503, { ok: embedderLoaded() });
-    return;
-  }
-  if (request.method !== "POST") throw new HttpError(405, "method_not_allowed");
-
-  switch (path) {
-    case "/api/status": {
-      await readJson(request, LIMITS.connectBytes);
-      send(response, 200, await status());
-      return;
-    }
-
-    case "/api/seller/connect": {
-      const body = parse(SellerConnect, await readJson(request, LIMITS.connectBytes));
-      // The token comes first, so only the seller can learn that a connection is already in place.
-      if (!tokenMatches(body.token)) throw new HttpError(401, "bad_token");
-      if (busy()) {
-        send(response, 409, { state: roomState().state, code: "already_connected" });
-        return;
-      }
-      const state = await connect(body.database_url);
-      send(response, state === "ready" ? 200 : 502, roomState());
-      return;
-    }
-
-    // Each slot is taken before the first await, so two requests arriving together cannot both pass the check.
-    case "/api/ask": {
-      const room = connected();
-      if (!room) throw new HttpError(503, "not_connected");
-      if (asking >= LIMITS.concurrentAsks) throw new HttpError(429, "busy");
-      asking += 1;
-      const signal = abandoned(response);
-      try {
-        const body = parse(Ask, await readJson(request, LIMITS.askBytes));
-        const model = models.MODELS.find((offered) => offered.id === body.model);
-        if (!model) throw new HttpError(400, "unknown_model");
-        const validated = await safeValidateUIMessages({ messages: body.messages });
-        // Only what the page sends: text from the user and the assistant. A caller's system message would sit beside the
-        // room's own instructions, and a file part would have the model library fetch its URL from inside the room.
-        const foreign = (message: UIMessage) =>
-          (message.role !== "user" && message.role !== "assistant") || message.parts.some((part) => part.type !== "text");
-        if (!validated.success || validated.data.some(foreign)) throw new HttpError(400, "bad_messages");
-        await answer(room, validated.data, body.last_seq, model, response, signal);
-      } finally {
-        asking -= 1;
-      }
-      return;
-    }
-
-    case "/api/compare": {
-      const room = connected();
-      if (!room) throw new HttpError(503, "not_connected");
-      if (comparing >= LIMITS.concurrentCompares) throw new HttpError(429, "busy");
-      comparing += 1;
-      const signal = abandoned(response);
-      try {
-        const input = parse(CompareInput, await readJson(request, LIMITS.compareBytes));
-        response.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-store" });
-        const emit = (event: CompareEvent) => response.write(`${JSON.stringify(event)}\n`);
-        try {
-          await compare(room, input, emit, signal);
-        } catch {
-          if (!signal.aborted) emit({ type: "error", code: "compare_failed" });
-        }
-        response.end();
-      } finally {
-        comparing -= 1;
-      }
-      return;
-    }
-
-    case "/api/room":
-    case "/api/provision":
-      await privateSearch(request, response);
-      return;
-
-    default:
-      throw new HttpError(404, "not_found");
-  }
+function requireSeller(): Seller {
+  const seller = connectedSeller();
+  if (!seller) throw new Refusal(503, "not_connected");
+  return seller;
 }
 
-// A client that trickles its request must not hold a slot for Node's default five minutes. A minute covers the largest
-// body a page sends, a comparison of about 2.5 MB; Private search's original server allowed 45 s.
-const server = createServer({ headersTimeout: 10_000, requestTimeout: 60_000 }, (request, response) => {
-  route(request, response).catch((error: unknown) => {
-    if (response.headersSent) {
-      response.destroy();
-      return;
-    }
-    // Only fixed codes leave the enclave; an error message could quote a row or a credential.
-    if (error instanceof HttpError) send(response, error.status, { code: error.code });
+// A client that trickles its request must not hold a place for Node's default five minutes. A minute is enough for the
+// largest body a page sends.
+const server = createServer({ headersTimeout: 10_000, requestTimeout: 60_000 }, async (request, response) => {
+  try {
+    await route(request, response);
+  } catch (error) {
+    if (response.headersSent) response.destroy();
+    else if (error instanceof Refusal) send(response, error.status, { code: error.code });
     else send(response, 500, { code: "internal" });
-  });
+  }
 });
 
-// Listen first, so requests right after a restart get a clear 503 instead of a gateway error.
+// The server listens first, so requests right after a restart get a clear 503 instead of a gateway error.
 server.listen(PORT, "0.0.0.0", () => console.log(`room listening on ${PORT}`));
-void loadEmbedder().then(
+void verifyInference();
+loadEmbedder().then(
   () => console.log("embedder loaded"),
   () => console.log("embedder failed to load"),
 );
-void models.verifyInference();

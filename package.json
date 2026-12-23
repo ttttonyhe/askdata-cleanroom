@@ -8,8 +8,7 @@
   },
   "scripts": {
     "start": "node src/main.ts",
-    "fetch-model": "node scripts/fetch-model.ts",
-    "fetch-classifier": "node private-search/fetch-classifier.mjs",
+    "fetch-models": "node scripts/fetch-models.ts",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit"
   },

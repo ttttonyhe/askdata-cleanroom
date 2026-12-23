@@ -23,6 +23,6 @@ Thumbs.db
 # Logs
 *.log
 
-# Dependencies and model weights (fetched by scripts/fetch-model.ts)
+# Dependencies and model weights (fetched by scripts/fetch-models.ts)
 node_modules/
 models/
